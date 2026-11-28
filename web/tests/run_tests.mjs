@@ -2,9 +2,9 @@
 // NEXT-GEN MoE STREAMING ENGINE: WEB & GATEWAY REGRESSION TEST SUITE
 // ==============================================================================
 // Two layers:
-//   A. Offline unit tests — real logic (entropy, alignment, zoom, LFRU).
-//      No string-literal assertions: the old markdown tests only asserted
-//      that a hardcoded string contained itself, so they were deleted.
+//   A. Offline unit tests import the same pure helpers used by the UI.
+//      They cover entropy/confidence, image zoom, session-slot mapping, and
+//      markdown URL filtering. The bundle smoke check validates the built UI.
 //   B. Live API-contract tests — spawn the REAL moe_engine server on a
 //      test port (MOE_ENGINE_BIN + MOE_MODEL, defaults below) with
 //      MOE_API_KEY set, and assert /health shape, the 401-without-key
@@ -25,6 +25,13 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { calculateEntropyAndConfidence } from '../src/utils/systemOneMetrics.js';
+import { clampImageZoom } from '../src/utils/imageZoom.js';
+import { isSafeMarkdownHref } from '../src/utils/markdownHref.js';
+import { allocateSessionCacheSlot, ENGINE_CHAT_SLOT_COUNT, normalizeSessionCacheSlots } from '../src/utils/chatSlots.js';
+import { loadChatMessages, loadChatSessions, loadChatState } from '../src/utils/chatPersistence.js';
+import { readStoredJson, readStoredJsonResult, writeStoredJson } from '../src/utils/safeStorage.js';
+import { createSandboxDocument } from '../src/utils/sandboxDocument.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -67,54 +74,95 @@ function skip(name, reason) {
 }
 
 // ------------------------------------------------------------------------------
-// A. Offline unit tests (real logic, no string literals)
+// A. Offline tests against pure production helpers
 // ------------------------------------------------------------------------------
 test('1. SystemOne: Shannon entropy & confidence classification', () => {
-  function calculateEntropy(probs) {
-    let H = 0;
-    for (const p of probs) {
-      if (p > 1e-9) H -= p * Math.log2(p);
-    }
-    return H;
-  }
-  const uniformH = calculateEntropy([0.25, 0.25, 0.25, 0.25]);
-  assert.ok(Math.abs(uniformH - 2.0) < 1e-5, 'Uniform 4-way distribution must have H=2.0 bits');
-  const dominantH = calculateEntropy([0.98, 0.01, 0.005, 0.005]);
-  assert.ok(dominantH < 0.2, 'Dominant distribution must have near-zero entropy');
+  const uniform = calculateEntropyAndConfidence([
+    { probability: 0.25 }, { probability: 0.25 },
+    { probability: 0.25 }, { probability: 0.25 },
+  ]);
+  assert.ok(Math.abs(uniform.entropy - 2.0) < 1e-5);
+  assert.strictEqual(uniform.confidence, 'Ambiguous');
+
+  const dominant = calculateEntropyAndConfidence([
+    { probability: 0.98 }, { probability: 0.01 },
+    { probability: 0.005 }, { probability: 0.005 },
+  ]);
+  assert.ok(dominant.entropy < 0.2);
+  assert.strictEqual(dominant.confidence, 'Very High');
 });
 
-test('2. Image Synthesis: tile size alignment to multiples of 32', () => {
-  function alignTo32(val, min = 256, max = 2048) {
-    const clamped = Math.max(min, Math.min(max, val));
-    return Math.round(clamped / 32) * 32;
-  }
-  assert.strictEqual(alignTo32(500), 512);
-  assert.strictEqual(alignTo32(250), 256);
-  assert.strictEqual(alignTo32(2100), 2048);
-  assert.strictEqual(alignTo32(768), 768);
+test('2. Image Lightbox: zoom clamping between 1.0x and 3.0x', () => {
+  assert.strictEqual(clampImageZoom(0.5), 1.0);
+  assert.strictEqual(clampImageZoom(1.5), 1.5);
+  assert.strictEqual(clampImageZoom(3.8), 3.0);
+  assert.strictEqual(clampImageZoom(Number.NaN), 1.0);
 });
 
-test('3. Image Lightbox: zoom clamping between 1.0x and 3.0x', () => {
-  function clampZoom(z) {
-    return Math.max(1.0, Math.min(3.0, Number(z.toFixed(1))));
-  }
-  assert.strictEqual(clampZoom(0.5), 1.0);
-  assert.strictEqual(clampZoom(1.5), 1.5);
-  assert.strictEqual(clampZoom(3.8), 3.0);
+test('3. Chat KV cache slots are unique and use least-recently-used eviction', () => {
+  assert.strictEqual(ENGINE_CHAT_SLOT_COUNT, 64);
+  const sessions = [
+    { slotId: 1, title: 'one', updatedAt: 1, cacheSlot: 0, lastCacheAccess: 10 },
+    { slotId: 2, title: 'two', updatedAt: 2, cacheSlot: 1, lastCacheAccess: 20 },
+    { slotId: 3, title: 'three', updatedAt: 3 }
+  ];
+  const first = allocateSessionCacheSlot(sessions, 3, 30, 2);
+  assert.strictEqual(first.cacheSlot, 0);
+  assert.strictEqual(first.evictedSessionId, 1);
+  assert.strictEqual(first.needsReset, true);
+  assert.strictEqual(first.sessions.find(session => session.slotId === 1).cacheSlot, undefined);
+  assert.strictEqual(first.sessions.find(session => session.slotId === 3).cacheNeedsReset, true);
+
+  const touched = allocateSessionCacheSlot(first.sessions, 2, 35, 2);
+  const second = allocateSessionCacheSlot(touched.sessions, 1, 40, 2);
+  assert.strictEqual(second.cacheSlot, 0);
+  assert.strictEqual(second.evictedSessionId, 3);
+  assert.throws(() => allocateSessionCacheSlot(sessions, -1, 30, 2), RangeError);
+
+  const normalized = normalizeSessionCacheSlots([
+    { slotId: 4, title: 'four', updatedAt: 4, cacheSlot: 0 },
+    { slotId: 5, title: 'five', updatedAt: 5, cacheSlot: 0 }
+  ], 2);
+  assert.strictEqual(new Set(normalized.map(session => session.cacheSlot)).size, 2);
 });
 
-test('4. LFRU cache scoring & CACHE_ROUTE margin substitution', () => {
-  function lfruScore(freq, recency) {
-    return freq * 256 + Math.min(255, recency);
-  }
-  assert.strictEqual(lfruScore(10, 42), 2602);
-  assert.strictEqual(lfruScore(12, 300), 12 * 256 + 255);
-  const epsilon = 0.08;
-  const shouldSubstitute = Math.abs(0.45 - 0.42) < epsilon;
-  assert.strictEqual(shouldSubstitute, true, 'Cache route substitution must fire within epsilon margin');
+test('4. Local chat persistence validates data and handles storage failures', () => {
+  const values = new Map();
+  const storage = {
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value)
+  };
+  const sessions = loadChatSessions(storage, 100);
+  assert.strictEqual(sessions.length, 1);
+  assert.strictEqual(sessions[0].cacheNeedsReset, true);
+  values.set('jxai_messages_v1', JSON.stringify({
+    0: [{ id: 'm1', role: 'user', content: 'hello' }, { id: 4, role: 'user', content: 'bad' }],
+    invalid: [{ id: 'm2', role: 'assistant', content: 'ignored' }]
+  }));
+  assert.deepStrictEqual(loadChatMessages(storage), {
+    0: [{ id: 'm1', role: 'user', content: 'hello' }]
+  });
+  assert.deepStrictEqual(readStoredJson(storage, 'broken', { ok: true }), { ok: true });
+  assert.deepStrictEqual(writeStoredJson(storage, 'too-large', 'long', 2), { ok: false, reason: 'too_large' });
+  assert.deepStrictEqual(writeStoredJson(null, 'unavailable', {}), { ok: false, reason: 'unavailable' });
+  values.set('jxai_sessions_v1', '{corrupt');
+  const loaded = loadChatState(storage, 200);
+  assert.strictEqual(loaded.sessionsWritable, false);
+  assert.strictEqual(loaded.sessions[0].slotId, 0);
+  assert.strictEqual(values.get('jxai_sessions_v1'), '{corrupt');
+  assert.strictEqual(readStoredJsonResult(storage, 'jxai_sessions_v1', []).reason, 'invalid');
 });
 
-test('5. Built bundle: web/dist exists and references a real JS asset', () => {
+test('5. Interactive sandbox document blocks external resources and network access', () => {
+  const document = createSandboxDocument('<script>window.ready = true</script>');
+  assert.ok(document.includes('Content-Security-Policy'));
+  assert.ok(document.includes("connect-src 'none'"));
+  assert.ok(document.includes("default-src 'none'"));
+  assert.ok(document.includes("navigate-to 'none'"));
+  assert.ok(document.includes('<script>window.ready = true</script>'));
+});
+
+test('6. Built bundle: web/dist exists and references a real JS asset', () => {
   const distDir = path.join(REPO_ROOT, 'web', 'dist');
   const indexHtml = path.join(distDir, 'index.html');
   assert.ok(fs.existsSync(indexHtml), 'web/dist/index.html must exist (run `npm run build`)');
@@ -126,20 +174,14 @@ test('5. Built bundle: web/dist exists and references a real JS asset', () => {
   assert.ok(fs.statSync(assetPath).size > 10_000, 'built JS asset is suspiciously small');
 });
 
-test('6. Markdown href allow-list rejects javascript:/data: schemes', () => {
-  // Mirrors web/src/utils/markdownParser.tsx link gate.
-  function isSafeHref(href) {
-    const h = String(href).trim();
-    return /^(https?:|mailto:|#|\/|\.\/|\.\.\/)/i.test(h) &&
-           !/^(javascript|data|vbscript):/i.test(h);
-  }
-  assert.strictEqual(isSafeHref('https://example.com'), true);
-  assert.strictEqual(isSafeHref('/docs'), true);
-  assert.strictEqual(isSafeHref('#section'), true);
-  assert.strictEqual(isSafeHref('mailto:a@b.c'), true);
-  assert.strictEqual(isSafeHref('javascript:alert(1)'), false);
-  assert.strictEqual(isSafeHref('data:text/html,<script>'), false);
-  assert.strictEqual(isSafeHref('vbscript:msgbox(1)'), false);
+test('7. Markdown href allow-list rejects executable schemes', () => {
+  assert.strictEqual(isSafeMarkdownHref('https://example.com'), true);
+  assert.strictEqual(isSafeMarkdownHref('/docs'), true);
+  assert.strictEqual(isSafeMarkdownHref('#section'), true);
+  assert.strictEqual(isSafeMarkdownHref('mailto:a@b.c'), true);
+  assert.strictEqual(isSafeMarkdownHref('javascript:alert(1)'), false);
+  assert.strictEqual(isSafeMarkdownHref('data:text/html,<script>'), false);
+  assert.strictEqual(isSafeMarkdownHref('vbscript:msgbox(1)'), false);
 });
 
 // ------------------------------------------------------------------------------

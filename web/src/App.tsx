@@ -26,6 +26,9 @@ import {
 } from './types';
 import { translations } from './utils/i18n';
 import { apiFetch } from './utils/api';
+import { allocateSessionCacheSlot } from './utils/chatSlots.js';
+import { loadChatState, MESSAGES_STORAGE_KEY, SESSIONS_STORAGE_KEY } from './utils/chatPersistence.js';
+import { getBrowserStorage, writeStoredJson } from './utils/safeStorage.js';
 
 const DEFAULT_SAMPLER: SamplerSettings = {
   temperature: 0.7,
@@ -49,43 +52,75 @@ export const App: React.FC = () => {
   );
   const [samplerSettings, setSamplerSettings] = useState<SamplerSettings>(DEFAULT_SAMPLER);
 
-  const [sessions, setSessions] = useState<ChatSessionMeta[]>(() => {
-    try {
-      const saved = localStorage.getItem('jxai_sessions_v1');
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      }
-    } catch {}
-    return [{ slotId: 0, title: 'Session #0', updatedAt: Date.now() }];
-  });
+  const [initialChatState] = useState(() => loadChatState(getBrowserStorage()));
+  const [sessions, setSessions] = useState<ChatSessionMeta[]>(initialChatState.sessions);
+  const [messagesBySlot, setMessagesBySlot] = useState<Record<number, ChatMessage[]>>(initialChatState.messages);
+  const [storageWarning, setStorageWarning] = useState(
+    !initialChatState.sessionsWritable || !initialChatState.messagesWritable
+  );
+  const [cacheWarning, setCacheWarning] = useState('');
 
-  const [messagesBySlot, setMessagesBySlot] = useState<Record<number, ChatMessage[]>>(() => {
-    try {
-      const saved = localStorage.getItem('jxai_messages_v1');
-      if (saved) return JSON.parse(saved);
-    } catch {}
-    return {};
-  });
-
-  const [currentSlot, setCurrentSlot] = useState(0);
+  const [currentSlot, setCurrentSlot] = useState(() => sessions[0]?.slotId ?? 0);
   const [health, setHealth] = useState<EngineHealth | null>(null);
 
   useEffect(() => {
-    try {
-      localStorage.setItem('jxai_sessions_v1', JSON.stringify(sessions));
-    } catch {}
-  }, [sessions]);
+    const storage = getBrowserStorage();
+    const sessionsResult = initialChatState.sessionsWritable
+      ? writeStoredJson(storage, SESSIONS_STORAGE_KEY, sessions, 512 * 1024)
+      : { ok: false };
+    const messagesResult = initialChatState.messagesWritable
+      ? writeStoredJson(storage, MESSAGES_STORAGE_KEY, messagesBySlot)
+      : { ok: false };
+    setStorageWarning(!sessionsResult.ok || !messagesResult.ok);
+  }, [sessions, messagesBySlot]);
 
-  useEffect(() => {
+  const ensureSessionCacheSlot = async (
+    sessionId: number,
+    sourceSessions: ChatSessionMeta[] = sessions
+  ): Promise<number | null> => {
+    const now = Date.now();
+    let allocation;
     try {
-      localStorage.setItem('jxai_messages_v1', JSON.stringify(messagesBySlot));
-    } catch {}
-  }, [messagesBySlot]);
+      allocation = allocateSessionCacheSlot(sourceSessions, sessionId, now);
+    } catch {
+      setCacheWarning('Could not allocate a model cache slot for this chat.');
+      return null;
+    }
+    setSessions(allocation.sessions);
 
-  const handleNewChat = () => {
+    if (allocation.needsReset) {
+      try {
+        const response = await apiFetch('/v1/slots/clear', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ slot_id: allocation.cacheSlot })
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        setSessions(previous => previous.map(session => session.slotId === sessionId
+          ? { ...session, cacheNeedsReset: false }
+          : session));
+      } catch {
+        setCacheWarning('Could not reset the model cache slot. Check the engine connection and API key, then select this chat again.');
+        return null;
+      }
+    }
+    setCacheWarning('');
+    return allocation.cacheSlot;
+  };
+
+  const selectSession = async (sessionId: number, sourceSessions: ChatSessionMeta[] = sessions) => {
+    const cacheSlot = await ensureSessionCacheSlot(sessionId, sourceSessions);
+    if (cacheSlot === null) return;
+    setCurrentSlot(sessionId);
+  };
+
+  const handleNewChat = async () => {
     const nextSlot = sessions.reduce((mx, s) => Math.max(mx, s.slotId), currentSlot) + 1;
-    setSessions(prev => [{ slotId: nextSlot, title: `Session #${nextSlot}`, updatedAt: Date.now() }, ...prev]);
+    const created = { slotId: nextSlot, title: `Session #${nextSlot}`, updatedAt: Date.now() };
+    const nextSessions = [created, ...sessions];
+    setSessions(nextSessions);
+    const cacheSlot = await ensureSessionCacheSlot(nextSlot, nextSessions);
+    if (cacheSlot === null) return;
     setCurrentSlot(nextSlot);
     setActiveTab('chat');
   };
@@ -194,6 +229,11 @@ export const App: React.FC = () => {
         theme === 'dark' ? 'bg-[#070a12] text-slate-100' : 'theme-light bg-slate-100 text-slate-900'
       }`}
     >
+      {(storageWarning || cacheWarning) && (
+        <div role="status" className="fixed top-3 left-1/2 -translate-x-1/2 z-[100] max-w-[min(90vw,48rem)] rounded-lg border border-amber-500/40 bg-slate-950 px-4 py-2 text-xs text-amber-200 shadow-xl">
+          {cacheWarning || 'Chat history storage is unavailable, invalid, or full. Export important conversations before closing this page.'}
+        </div>
+      )}
       {/* Primary Left Navigation Rail */}
       <div
         className={`w-16 h-full flex flex-col items-center justify-between py-5 border-r z-20 ${
@@ -317,10 +357,11 @@ export const App: React.FC = () => {
             health={health}
             t={t}
             currentSlot={currentSlot}
-            onSelectSlot={setCurrentSlot}
+            onSelectSlot={selectSession}
             onNewChat={handleNewChat}
             sessions={sessions}
             setSessions={setSessions}
+            ensureSessionCacheSlot={ensureSessionCacheSlot}
             messagesBySlot={messagesBySlot}
             setMessagesBySlot={setMessagesBySlot}
             systemPrompt={systemPrompt}
@@ -373,7 +414,7 @@ export const App: React.FC = () => {
                   <button
                     key={item.id}
                     onClick={() => {
-                      if (item.slotId !== undefined) setCurrentSlot(item.slotId);
+                      if (item.slotId !== undefined) void selectSession(item.slotId);
                       setActiveTab(item.tab);
                       setIsSearchOpen(false);
                     }}

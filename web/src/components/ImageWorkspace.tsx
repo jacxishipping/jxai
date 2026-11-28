@@ -3,6 +3,7 @@ import { Image as ImageIcon, Sparkles, Maximize2, X, ZoomIn, ZoomOut, Loader2, D
 import { ImageResult } from '../types';
 import { Translations } from '../utils/i18n';
 import { apiFetch } from '../utils/api';
+import { clampImageZoom } from '../utils/imageZoom.js';
 
 interface ImageWorkspaceProps {
   t: Translations;
@@ -319,7 +320,7 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({ t }) => {
                 <Info className="w-4 h-4" />
               </button>
               <button
-                onClick={() => setZoomLevel(prev => Math.min(3, +(prev + 0.5).toFixed(1)))}
+                onClick={() => setZoomLevel(prev => clampImageZoom(prev + 0.5))}
                 aria-label={t.zoomIn}
                 className="p-2 rounded-lg bg-slate-900/80 border border-slate-700 text-white hover:bg-slate-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
                 title={t.zoomIn}
@@ -327,7 +328,7 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({ t }) => {
                 <ZoomIn className="w-4 h-4" />
               </button>
               <button
-                onClick={() => setZoomLevel(prev => Math.max(1, +(prev - 0.5).toFixed(1)))}
+                onClick={() => setZoomLevel(prev => clampImageZoom(prev - 0.5))}
                 aria-label={t.zoomOut}
                 className="p-2 rounded-lg bg-slate-900/80 border border-slate-700 text-white hover:bg-slate-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
                 title={t.zoomOut}

@@ -22,11 +22,14 @@ no key configured is refused unless --allow-insecure-remote is passed.
 import argparse
 import hmac
 import json
+import math
 import os
+import re
+import socket
 import sys
 import time
 import uuid
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.request import Request, urlopen, HTTPError
 from urllib.error import URLError
 
@@ -39,6 +42,18 @@ API_KEY = os.environ.get("MOE_API_KEY", "")
 CORS_ORIGINS = [
     o.strip() for o in os.environ.get("MOE_CORS_ORIGINS", "").split(",") if o.strip()
 ]
+
+
+def _upstream_timeout():
+    try:
+        value = float(os.environ.get("OLLAMA_TIMEOUT_SEC", "300"))
+    except (TypeError, ValueError):
+        return 300.0
+    return value if math.isfinite(value) and value >= 1.0 else 300.0
+
+
+UPSTREAM_TIMEOUT_SEC = _upstream_timeout()
+REQUEST_TIMEOUT_SEC = 15.0
 
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
@@ -56,7 +71,22 @@ def is_authorized(handler):
     return False
 
 
+def parse_json_object(body):
+    """Decode one JSON request body and require its top-level value to be an object."""
+    def reject_non_json_constant(value):
+        raise ValueError(f"Invalid JSON constant: {value}")
+
+    value = json.loads(body.decode("utf-8"), parse_constant=reject_non_json_constant)
+    if not isinstance(value, dict):
+        raise TypeError("Request body must be a JSON object.")
+    return value
+
+
 class JXAIAPIHandler(BaseHTTPRequestHandler):
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(REQUEST_TIMEOUT_SEC)
+
     def log_message(self, format, *args):
         print(f"[JXAI Gateway] {args[0]} {args[1]} {args[2]}")
 
@@ -97,19 +127,24 @@ class JXAIAPIHandler(BaseHTTPRequestHandler):
         req = Request(url, data=body, method=method)
         req.add_header("Content-Type", "application/json")
         try:
-            resp = urlopen(req)
+            resp = urlopen(req, timeout=UPSTREAM_TIMEOUT_SEC)
             return resp.status, json.loads(resp.read().decode("utf-8"))
         except HTTPError as e:
             return e.code, {"error": str(e)}
         except URLError as e:
+            if isinstance(e.reason, (TimeoutError, socket.timeout)):
+                return 504, {"error": "Ollama request timed out."}
             return 503, {"error": f"Ollama not reachable: {str(e)}"}
 
     def _proxy_stream_to_ollama(self, path, body, openai_format=True, model_name="qwen3.6:35b-a3b"):
         url = f"{OLLAMA_HOST}{path}"
         req = Request(url, data=body, method="POST")
         req.add_header("Content-Type", "application/json")
+        response_started = False
+        cmpl_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
+        created_ts = int(time.time())
         try:
-            resp = urlopen(req)
+            resp = urlopen(req, timeout=UPSTREAM_TIMEOUT_SEC)
             self.send_response(200)
             self._set_cors()
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -117,8 +152,7 @@ class JXAIAPIHandler(BaseHTTPRequestHandler):
             self.send_header("Connection", "keep-alive")
             self.send_header("X-JXAI-Engine", "JXAI Ollama Proxy (optional; NOT the native engine)")
             self.end_headers()
-            cmpl_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
-            created_ts = int(time.time())
+            response_started = True
             while True:
                 line = resp.readline()
                 if not line:
@@ -158,7 +192,31 @@ class JXAIAPIHandler(BaseHTTPRequestHandler):
             error_body = e.read().decode("utf-8")
             self._send_json(e.code, {"error": error_body})
         except URLError as e:
-            self._send_json(503, {"error": f"Ollama not reachable: {str(e)}"})
+            status = 504 if isinstance(e.reason, (TimeoutError, socket.timeout)) else 503
+            error = "Ollama request timed out." if status == 504 else f"Ollama not reachable: {str(e)}"
+            if response_started:
+                self._write_stream_error(error, openai_format)
+            else:
+                self._send_json(status, {"error": error})
+        except (TimeoutError, socket.timeout):
+            if response_started:
+                self._write_stream_error("Ollama request timed out.", openai_format)
+            else:
+                self._send_json(504, {"error": "Ollama request timed out."})
+        except (BrokenPipeError, ConnectionResetError):
+            # The client cancelled or disconnected; do not write another reply.
+            return
+
+    def _write_stream_error(self, message, openai_format):
+        try:
+            if openai_format:
+                event = {"error": {"message": message, "type": "upstream_error"}}
+                self.wfile.write(f"data: {json.dumps(event)}\n\ndata: [DONE]\n\n".encode("utf-8"))
+            else:
+                self.wfile.write((json.dumps({"error": message}) + "\n").encode("utf-8"))
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout):
+            pass
 
     def do_OPTIONS(self):
         self.send_response(200)
@@ -224,24 +282,46 @@ class JXAIAPIHandler(BaseHTTPRequestHandler):
         if not self._require_auth():
             return
         # Same 1 MiB body cap as the native engine (DoS bound).
-        try:
-            content_length = int(self.headers.get("Content-Length", "0"))
-        except (TypeError, ValueError):
+        content_lengths = self.headers.get_all("Content-Length", [])
+        if len(content_lengths) > 1:
+            self._send_json(400, {"error": "invalid_content_length",
+                                  "message": "Send exactly one Content-Length header."})
+            return
+        if self.headers.get("Transfer-Encoding") is not None:
+            self._send_json(400, {"error": "unsupported_transfer_encoding",
+                                  "message": "Transfer-Encoding is not supported; send a Content-Length body."})
+            return
+        length_text = content_lengths[0] if content_lengths else "0"
+        if not re.fullmatch(r"[0-9]+", length_text.strip()):
             self._send_json(400, {"error": "invalid_content_length",
                                   "message": "Content-Length must be a non-negative integer."})
             return
+        content_length = int(length_text.strip())
         if content_length < 0 or content_length > 1 * 1024 * 1024:
             self._send_json(413, {"error": "request_too_large",
                                   "message": "Request body exceeds the 1 MiB limit."})
             return
-        body = self.rfile.read(content_length) if content_length > 0 else b"{}"
+        try:
+            body = self.rfile.read(content_length) if content_length > 0 else b"{}"
+        except socket.timeout:
+            self._send_json(408, {"error": "request_timeout",
+                                  "message": "Timed out while reading the request body."})
+            return
+        if len(body) != content_length:
+            self._send_json(400, {"error": "incomplete_body",
+                                  "message": "Request body ended before Content-Length bytes arrived."})
+            return
 
         if path in ("/v1/chat/completions", "/v1/completions", "/api/chat", "/api/generate"):
             try:
-                req_data = json.loads(body.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
+                req_data = parse_json_object(body)
+            except (UnicodeDecodeError, ValueError, RecursionError):
                 self._send_json(400, {"error": "invalid_json",
                                       "message": "Request body must be valid JSON."})
+                return
+            except TypeError as e:
+                self._send_json(400, {"error": "json_object_required",
+                                      "message": str(e)})
                 return
             stream = req_data.get("stream", False)
             ollama_model = req_data.get("model", "qwen3.6:35b-a3b")
@@ -295,6 +375,10 @@ class JXAIAPIHandler(BaseHTTPRequestHandler):
             return
 
         self._send_json(404, {"error": "Not found"})
+
+
+class GatewayHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
 
 
 if __name__ == "__main__":
@@ -353,7 +437,10 @@ models. This is strongly discouraged.
     print(f"  Auth:            {'API key required (MOE_API_KEY)' if API_KEY else 'disabled (loopback only, no key set)'}")
     print()
 
-    server = HTTPServer((args.host, args.port), JXAIAPIHandler)
+    # A streaming completion must not prevent /health, model listing, or a
+    # second client from being served. Each connection gets its own daemon
+    # thread; process shutdown does not wait for a stuck upstream stream.
+    server = GatewayHTTPServer((args.host, args.port), JXAIAPIHandler)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

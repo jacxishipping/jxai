@@ -3,6 +3,7 @@ import { Target, CheckCircle2, Loader2, Sparkles, Gauge } from 'lucide-react';
 import { SystemOneResult } from '../types';
 import { Translations } from '../utils/i18n';
 import { apiFetch } from '../utils/api';
+import { calculateEntropyAndConfidence } from '../utils/systemOneMetrics.js';
 
 interface SystemOneWorkspaceProps {
   t: Translations;
@@ -17,29 +18,6 @@ export const SystemOneWorkspace: React.FC<SystemOneWorkspaceProps> = ({ t }) => 
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<SystemOneResult | null>(null);
-
-  const calculateEntropyAndConfidence = (
-    options: { probability: number }[]
-  ): { entropy: number; confidence: 'Very High' | 'High' | 'Moderate' | 'Low' | 'Ambiguous' } => {
-    if (options.length <= 1) return { entropy: 0, confidence: 'Very High' };
-    let entropy = 0;
-    for (const opt of options) {
-      if (opt.probability > 1e-9) {
-        entropy -= opt.probability * Math.log2(opt.probability);
-      }
-    }
-    const maxEntropy = Math.log2(options.length);
-    const normalizedEntropy = maxEntropy > 0 ? entropy / maxEntropy : 0;
-
-    let confidence: 'Very High' | 'High' | 'Moderate' | 'Low' | 'Ambiguous' = 'Moderate';
-    if (normalizedEntropy < 0.2) confidence = 'Very High';
-    else if (normalizedEntropy < 0.45) confidence = 'High';
-    else if (normalizedEntropy < 0.7) confidence = 'Moderate';
-    else if (normalizedEntropy < 0.9) confidence = 'Low';
-    else confidence = 'Ambiguous';
-
-    return { entropy, confidence };
-  };
 
   const handleEvaluate = async () => {
     setIsLoading(true);

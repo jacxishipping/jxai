@@ -38,14 +38,16 @@ import {
 import { MarkdownRenderer } from '../utils/markdownParser';
 import { Translations } from '../utils/i18n';
 import { apiFetch } from '../utils/api';
+import { createSandboxDocument } from '../utils/sandboxDocument.js';
 
 interface ChatWorkspaceProps {
   health: EngineHealth | null;
   onRefreshHealth?: () => void;
   t: Translations;
   currentSlot: number;
-  onSelectSlot: (slotId: number) => void;
+  onSelectSlot: (slotId: number, sessions?: ChatSessionMeta[]) => void | Promise<void>;
   onNewChat: () => void;
+  ensureSessionCacheSlot: (sessionId: number) => Promise<number | null>;
   sessions: ChatSessionMeta[];
   setSessions: React.Dispatch<React.SetStateAction<ChatSessionMeta[]>>;
   messagesBySlot: Record<number, ChatMessage[]>;
@@ -73,6 +75,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   currentSlot,
   onSelectSlot,
   onNewChat,
+  ensureSessionCacheSlot,
   sessions,
   setSessions,
   messagesBySlot,
@@ -82,6 +85,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   onRefreshHealth
 }) => {
   const messages = messagesBySlot[currentSlot] || [createWelcomeMessage(health)];
+  const activeSession = sessions.find(session => session.slotId === currentSlot);
+  const activeCacheSlot = activeSession?.cacheSlot;
 
   const updateSlotMessages = (slot: number, updater: (prev: ChatMessage[]) => ChatMessage[]) => {
     setMessagesBySlot(prevMap => {
@@ -131,7 +136,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       }
       if (sRes.ok) {
         const sData = await sRes.json();
-        const found = (sData.slots || []).find((s: KVSlotInfo) => s.slot_id === currentSlot);
+        const found = (sData.slots || []).find((s: KVSlotInfo) => s.slot_id === activeCacheSlot);
         setSlotStats(found || null);
       }
     } catch {
@@ -141,7 +146,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
   useEffect(() => {
     fetchModelsAndSlots();
-  }, [currentSlot, health?.model_name]);
+  }, [currentSlot, activeCacheSlot, health?.model_name]);
 
   useEffect(() => {
     if (messagesEndRef.current && typeof messagesEndRef.current.scrollIntoView === 'function') {
@@ -180,10 +185,12 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
   const handleClearCurrentSlot = async () => {
     try {
+      const cacheSlot = activeCacheSlot;
+      if (cacheSlot === undefined) return;
       await apiFetch('/v1/slots/clear', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ slot_id: currentSlot })
+        body: JSON.stringify({ slot_id: cacheSlot })
       });
       await fetchModelsAndSlots();
     } catch {
@@ -211,6 +218,13 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     assistantMsgId: string,
     isContinue: boolean
   ) => {
+    const cacheSlot = await ensureSessionCacheSlot(activeSlot);
+    if (cacheSlot === null) {
+      updateSlotMessages(activeSlot, previous => previous.map(message => message.id === assistantMsgId
+        ? { ...message, content: message.content + '\n\n[Could not prepare the model cache slot.]' }
+        : message));
+      return;
+    }
     setIsStreaming(true);
     setStreamTokens(0);
     setStreamElapsedSec(0);
@@ -238,7 +252,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           repetition_penalty: samplerSettings.repetition_penalty,
           speculative: samplerSettings.speculative,
           draft_tokens: samplerSettings.draft_tokens,
-          cache_slot: activeSlot,
+          cache_slot: cacheSlot,
           continue_assistant: isContinue,
           context_compaction: true
         })
@@ -309,7 +323,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                         disk_reads: telem.disk_reads,
                         ttft_ms: ttftMs,
                         queue_latency_ms: Math.max(0.2, (telem.wall_ms || 1) * 0.1),
-                        cache_slot: activeSlot
+                        cache_slot: cacheSlot
                       }
                     : m.telemetry
                 };
@@ -388,7 +402,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           ? {
               ...s,
               title: s.title.startsWith('Session #') ? autoTitle : s.title,
-              updatedAt: Date.now()
+              updatedAt: Date.now(),
+              lastCacheAccess: Date.now()
             }
           : s
       );
@@ -404,7 +419,13 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
   const handleContinue = async (msgId: string) => {
     if (isStreaming) return;
-    await streamCompletion(currentSlot, [{ role: 'user', content: 'continue' }], msgId, true);
+    const historyToSend = [
+      ...(systemPrompt ? [{ role: 'system' as const, content: systemPrompt }] : []),
+      ...messages
+        .filter(message => message.id !== 'welcome' && message.content.trim().length > 0)
+        .map(message => ({ role: message.role, content: message.content }))
+    ];
+    await streamCompletion(currentSlot, historyToSend, msgId, true);
   };
 
   const handleRegenerate = async (assistantMsgId: string) => {
@@ -492,18 +513,12 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   };
 
   const handleDeleteSession = (slotId: number) => {
-    setSessions(prev => {
-      const next = prev.filter(s => s.slotId !== slotId);
-      if (next.length === 0) {
-        const fallback = { slotId: 0, title: 'Session #0', updatedAt: Date.now() };
-        onSelectSlot(0);
-        return [fallback];
-      }
-      if (slotId === currentSlot) {
-        onSelectSlot(next[0].slotId);
-      }
-      return next;
-    });
+    const remaining = sessions.filter(session => session.slotId !== slotId);
+    const sessionsToKeep = remaining.length > 0
+      ? remaining
+      : [{ slotId: 0, title: 'Session #0', updatedAt: Date.now(), cacheSlot: 0, cacheNeedsReset: true }];
+    setSessions(sessionsToKeep);
+    if (slotId === currentSlot) void onSelectSlot(sessionsToKeep[0].slotId, sessionsToKeep);
     setMessagesBySlot(prev => {
       const copy = { ...prev };
       delete copy[slotId];
@@ -615,7 +630,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               return (
                 <div
                   key={sess.slotId}
-                  onClick={() => onSelectSlot(sess.slotId)}
+                  onClick={() => void onSelectSlot(sess.slotId)}
                   className={`group flex items-center justify-between px-3 py-2 rounded-xl cursor-pointer transition-colors text-xs ${
                     isActive
                       ? 'bg-blue-600/20 border border-blue-500/40 text-slate-100'
@@ -651,7 +666,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   ) : (
                     <div className="truncate pr-2">
                       <div className="font-medium truncate">{sess.title}</div>
-                      <div className="text-[10px] font-mono text-slate-500">KV Slot #{sess.slotId}</div>
+                      <div className="text-[10px] font-mono text-slate-500">
+                        {sess.cacheSlot === undefined ? 'KV cache pending' : `KV Slot #${sess.cacheSlot}`}
+                      </div>
                     </div>
                   )}
                   <div className="flex items-center space-x-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
@@ -1097,7 +1114,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             previewTab === 'preview' ? (
               <iframe
                 title="Interactive Sandbox"
-                srcDoc={'<!DOCTYPE html><html><' + 'head><meta charset="utf-8"><' + 'style>body{margin:0;padding:12px;background:#0f172a;color:#f8fafc;font-family:system-ui;}<' + '/style><' + '/head><body>' + sandboxHtml + '<' + '/body><' + '/html>'}
+                srcDoc={createSandboxDocument(sandboxHtml)}
                 sandbox="allow-scripts"
                 className="w-full h-full rounded-xl border border-slate-800 bg-slate-900 shadow-inner"
               />

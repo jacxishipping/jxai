@@ -13,6 +13,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Gateway request validation tests
+        run: python3 -m unittest discover -s tests -v
+
       - name: Install build dependencies
         run: |
           sudo apt-get update -qq

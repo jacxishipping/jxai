@@ -170,6 +170,9 @@ export interface ChatSessionMeta {
   slotId: number;
   title: string;
   updatedAt: number;
+  cacheSlot?: number;
+  cacheNeedsReset?: boolean;
+  lastCacheAccess?: number;
 }
 
 export type SupportedLanguage = 'en' | 'it' | 'de' | 'zh-CN' | 'zh-TW' | 'id' | 'pt-BR';

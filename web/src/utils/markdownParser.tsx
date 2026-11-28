@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Copy, Check, Code, Eye } from 'lucide-react';
+import { isSafeMarkdownHref } from './markdownHref.js';
 
 interface CodeBlockProps {
   language: string;
@@ -234,9 +235,7 @@ function parseInlineSpans(text: string): React.ReactNode[] {
     const linkMatch = remaining.match(/^\[([^\]]+)\]\(([^)]+)\)/);
     if (linkMatch) {
       const href = linkMatch[2].trim();
-      const safe =
-        /^(https?:|mailto:|#|\/|\.\/|\.\.\/)/i.test(href) &&
-        !/^(javascript|data|vbscript):/i.test(href);
+      const safe = isSafeMarkdownHref(href);
       if (safe) {
         nodes.push(
           <a

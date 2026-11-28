@@ -369,8 +369,11 @@ the UI calls relative `/v1/*` and `/health` URLs. No separate frontend
 server is needed.
 
 - **Chat** — streaming chat with dual-channel reasoning, per-token
-  telemetry, and model/slot info. Handles disconnects, cancellation,
-  empty responses, malformed chunks, and server errors without hanging.
+  telemetry, and model/slot info. Saved conversations keep their full
+  transcript while an LRU allocator assigns the engine's 64 KV cache slots;
+  an evicted conversation is replayed from its saved history on next use.
+  Handles disconnects, cancellation, empty responses, malformed chunks,
+  and server errors without hanging.
 - **3D Cortex Atlas** — live expert routing map from `/experts`.
 - **Profiler** — measured latency/throughput from `/profile`.
 - **SystemOne** — zero-token categorical evaluation (see §5).
@@ -379,6 +382,12 @@ server is needed.
 - **Settings** — API key, system prompt, sampler settings, language, and
   a connection card showing backend (native engine), loaded model, and
   max context.
+- **Local history** — session and message data are validated on load and
+  writes are bounded. If browser storage is full or unavailable, the UI
+  warns that recent changes may not persist. API keys remain memory-only.
+- **Interactive code preview** — runs in an opaque-origin sandbox iframe
+  with a content security policy that blocks network connections, external
+  frames, forms, and plug-ins while keeping inline demos usable.
 
 **API key handling:** the key is **memory-only**. It is kept in the page's
 JavaScript memory, never written to `localStorage`, `sessionStorage`, a
@@ -531,7 +540,11 @@ running. Do not confuse it with `moe_engine serve`.
 JXAI_ALLOW_OLLAMA_PROXY=1 python3 jxai_gateway.py --port 8002
 # Opt-in env is required. Default port 8001 is the engine's — pick another
 # if moe_engine is already running. CORS mirrors MOE_CORS_ORIGINS (empty =
-# same-origin only; never Access-Control-Allow-Origin: *).
+# same-origin only; never Access-Control-Allow-Origin: *). The gateway is
+# threaded so a streaming request does not block health/model endpoints.
+# Client request reads time out after 15 seconds. Upstream calls default to
+# a 300-second timeout; uncomment this example to override it:
+# OLLAMA_TIMEOUT_SEC=600 JXAI_ALLOW_OLLAMA_PROXY=1 python3 jxai_gateway.py --port 8002
 ```
 
 The old `run_open_webui.bat` starts the native engine on :8001 and Open
