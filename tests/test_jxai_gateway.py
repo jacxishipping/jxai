@@ -44,8 +44,11 @@ class ParseJsonObjectTests(unittest.TestCase):
             with self.subTest(body=body):
                 with self.assertRaises((ValueError, UnicodeDecodeError, RecursionError)):
                     parse_json_object(body)
+
+    def test_rejects_deeply_nested_non_object_json(self):
         deeply_nested = b"[" * 100_000 + b"0" + b"]" * 100_000
-        with self.assertRaises(RecursionError):
+        # Python versions may decode nested arrays iteratively or hit their recursion limit.
+        with self.assertRaises((TypeError, RecursionError)):
             parse_json_object(deeply_nested)
 
     def test_handler_returns_400_for_non_object_json(self):
