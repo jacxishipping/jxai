@@ -29,7 +29,7 @@ import { calculateEntropyAndConfidence } from '../src/utils/systemOneMetrics.js'
 import { clampImageZoom } from '../src/utils/imageZoom.js';
 import { isSafeMarkdownHref } from '../src/utils/markdownHref.js';
 import { allocateSessionCacheSlot, ENGINE_CHAT_SLOT_COUNT, normalizeSessionCacheSlots } from '../src/utils/chatSlots.js';
-import { loadChatMessages, loadChatSessions, loadChatState } from '../src/utils/chatPersistence.js';
+import { loadChatMessages, loadChatSessions, loadChatState, parseChatExport } from '../src/utils/chatPersistence.js';
 import { readStoredJson, readStoredJsonResult, writeStoredJson } from '../src/utils/safeStorage.js';
 import { createSandboxDocument } from '../src/utils/sandboxDocument.js';
 
@@ -151,6 +151,15 @@ test('4. Local chat persistence validates data and handles storage failures', ()
   assert.strictEqual(loaded.sessions[0].slotId, 0);
   assert.strictEqual(values.get('jxai_sessions_v1'), '{corrupt');
   assert.strictEqual(readStoredJsonResult(storage, 'jxai_sessions_v1', []).reason, 'invalid');
+});
+
+test('Conversation imports reject malformed exports and retain valid transcripts', () => {
+  const message = { id: 'm1', role: 'assistant', content: 'restored', reasoning_content: 'because' };
+  assert.deepStrictEqual(parseChatExport({ title: '  Saved  ', messages: [message] }), {
+    title: 'Saved', messages: [message]
+  });
+  assert.strictEqual(parseChatExport({ messages: [{ ...message, role: 'admin' }] }), null);
+  assert.strictEqual(parseChatExport({ messages: Array(1001).fill(message) }), null);
 });
 
 test('5. Interactive sandbox document blocks external resources and network access', () => {

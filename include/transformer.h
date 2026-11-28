@@ -280,6 +280,19 @@ public:
         const ProfileSample& profile
     )>;
 
+    struct GenerationStats {
+        uint32_t prompt_tokens = 0;
+        uint32_t reused_tokens = 0;
+        uint32_t generated_tokens = 0;
+        std::vector<uint32_t> generated_token_ids;
+        double prefill_ms = 0;
+        double decode_ms = 0;
+        double prefill_matmul_ms = 0, prefill_attention_ms = 0, prefill_head_ms = 0;
+        double decode_matmul_ms = 0, decode_attention_ms = 0, decode_head_ms = 0;
+    };
+    // Called between forward steps, including prefill. Return false to cancel.
+    using GenerationControl = std::function<bool(const char* phase, uint32_t completed, uint32_t total)>;
+
     void generate_stream(
         const std::string& prompt,
         uint32_t max_new_tokens,
@@ -289,7 +302,9 @@ public:
         StreamCallback on_token,
         bool continue_assistant = false,
         bool enable_speculative = false,
-        uint32_t draft_count = 2
+        uint32_t draft_count = 2,
+        GenerationControl control = nullptr,
+        GenerationStats* stats = nullptr
     );
 
     // Multi-Token Prediction (MTP) speculative batch verification helper

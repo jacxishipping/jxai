@@ -8,6 +8,7 @@ import {
   ChevronRight,
   Eye,
   Code,
+  Gauge,
   Zap,
   Clock,
   Layers,
@@ -20,11 +21,13 @@ import {
   Paperclip,
   X,
   Download,
+  Upload,
   Trash2,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
-  Loader2
+  Loader2,
+  Search
 } from 'lucide-react';
 import {
   AttachedFile,
@@ -37,7 +40,7 @@ import {
 } from '../types';
 import { MarkdownRenderer } from '../utils/markdownParser';
 import { Translations } from '../utils/i18n';
-import { apiFetch } from '../utils/api';
+import { apiFetch, createRequestId } from '../utils/api';
 import { createSandboxDocument } from '../utils/sandboxDocument.js';
 
 interface ChatWorkspaceProps {
@@ -47,6 +50,7 @@ interface ChatWorkspaceProps {
   currentSlot: number;
   onSelectSlot: (slotId: number, sessions?: ChatSessionMeta[]) => void | Promise<void>;
   onNewChat: () => void;
+  onImportChat: (value: unknown) => void | Promise<void>;
   ensureSessionCacheSlot: (sessionId: number) => Promise<number | null>;
   sessions: ChatSessionMeta[];
   setSessions: React.Dispatch<React.SetStateAction<ChatSessionMeta[]>>;
@@ -56,17 +60,10 @@ interface ChatWorkspaceProps {
   samplerSettings: SamplerSettings;
 }
 
-const createWelcomeMessage = (health: EngineHealth | null): ChatMessage => ({
+const createWelcomeMessage = (): ChatMessage => ({
   id: 'welcome',
   role: 'assistant',
-  content: `### Welcome to the Next-Gen MoE Streaming Inference Engine
-
-Dense attention parameters (GQA/MLA), embedding matrices, and router gating tables stay resident in zero-copy RAM/VRAM, while sparse MoE expert matrices are dynamically streamed from NVMe disk using **PILOT asynchronous overlapped I/O** and **LFRU cache pinning**.
-
-- **Vectorized SIMD & Tensor Core Compute**: AVX-512, AVX2+FMA3, and Vulkan 1.3 Cooperative Matrix.
-- **Cache-Aware Routing (CACHE_ROUTE)**: Automatic expert substitution ($\\Delta p < \\epsilon$) to eliminate disk I/O.
-- **Interactive Sandbox**: Tag code blocks \`\`\`html or \`\`\`svg to inspect live rendering in the sandbox on the right!`,
-  reasoning_content: `MoE Core Initialized. Model: ${health?.model_name || 'No model loaded'}.`
+  content: 'What would you like to work on?'
 });
 
 export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
@@ -75,6 +72,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   currentSlot,
   onSelectSlot,
   onNewChat,
+  onImportChat,
   ensureSessionCacheSlot,
   sessions,
   setSessions,
@@ -84,13 +82,13 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   samplerSettings,
   onRefreshHealth
 }) => {
-  const messages = messagesBySlot[currentSlot] || [createWelcomeMessage(health)];
+  const messages = messagesBySlot[currentSlot] || [createWelcomeMessage()];
   const activeSession = sessions.find(session => session.slotId === currentSlot);
   const activeCacheSlot = activeSession?.cacheSlot;
 
   const updateSlotMessages = (slot: number, updater: (prev: ChatMessage[]) => ChatMessage[]) => {
     setMessagesBySlot(prevMap => {
-      const currentList = prevMap[slot] || [createWelcomeMessage(health)];
+      const currentList = prevMap[slot] || [createWelcomeMessage()];
       return {
         ...prevMap,
         [slot]: updater(currentList)
@@ -107,7 +105,14 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
   const [editingText, setEditingText] = useState('');
   const [attachedFiles, setAttachedFiles] = useState<AttachedFile[]>([]);
-  const [showSessions, setShowSessions] = useState(true);
+  const [showSessions, setShowSessions] = useState(() => typeof window === 'undefined' || window.matchMedia('(min-width: 1024px)').matches);
+  const [isNarrowLayout, setIsNarrowLayout] = useState(() => typeof window !== 'undefined' && window.matchMedia('(max-width: 1023px)').matches);
+  const [showPreview, setShowPreview] = useState(() => typeof window !== 'undefined' && window.matchMedia('(min-width: 1440px)').matches);
+  const [showTelemetry, setShowTelemetry] = useState(false);
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
+  const messagesFeedRef = useRef<HTMLDivElement>(null);
+  const followOutputRef = useRef(true);
+  const [sessionSearch, setSessionSearch] = useState('');
   const [models, setModels] = useState<LocalModelInfo[]>([]);
   const [isSwitchingModel, setIsSwitchingModel] = useState(false);
   const [slotStats, setSlotStats] = useState<KVSlotInfo | null>(null);
@@ -122,9 +127,42 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const [isPulling, setIsPulling] = useState(false);
 
   const abortControllerRef = useRef<AbortController | null>(null);
+  const activeRequestIdRef = useRef<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const importInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const narrow = window.matchMedia('(max-width: 1023px)');
+    const wide = window.matchMedia('(min-width: 1440px)');
+    const syncLayout = () => {
+      setIsNarrowLayout(narrow.matches);
+      setShowSessions(!narrow.matches);
+      setShowPreview(wide.matches);
+    };
+    narrow.addEventListener('change', syncLayout);
+    wide.addEventListener('change', syncLayout);
+    return () => {
+      narrow.removeEventListener('change', syncLayout);
+      wide.removeEventListener('change', syncLayout);
+    };
+  }, []);
+
+  useEffect(() => {
+    followOutputRef.current = true;
+    setShowJumpToLatest(false);
+  }, [currentSlot]);
+
+  useEffect(() => {
+    const closePanel = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (showSessions && isNarrowLayout) setShowSessions(false);
+      else setShowPreview(false);
+    };
+    window.addEventListener('keydown', closePanel);
+    return () => window.removeEventListener('keydown', closePanel);
+  }, [showSessions, isNarrowLayout]);
 
   const fetchModelsAndSlots = async () => {
     try {
@@ -149,7 +187,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   }, [currentSlot, activeCacheSlot, health?.model_name]);
 
   useEffect(() => {
-    if (messagesEndRef.current && typeof messagesEndRef.current.scrollIntoView === 'function') {
+    if (followOutputRef.current && messagesEndRef.current && typeof messagesEndRef.current.scrollIntoView === 'function') {
       try {
         messagesEndRef.current.scrollIntoView({ behavior: 'smooth' });
       } catch {
@@ -159,6 +197,11 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   }, [messages]);
 
   const handleStop = () => {
+    const requestId = activeRequestIdRef.current;
+    if (requestId) {
+      void apiFetch(`/v1/requests/${encodeURIComponent(requestId)}`, { method: 'DELETE' }).catch(() => {});
+      activeRequestIdRef.current = null;
+    }
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
       abortControllerRef.current = null;
@@ -230,6 +273,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     setStreamElapsedSec(0);
     const controller = new AbortController();
     abortControllerRef.current = controller;
+    const requestId = createRequestId();
+    activeRequestIdRef.current = requestId;
     setCollapsedReasoning(prev => ({ ...prev, [assistantMsgId]: false }));
 
     const requestStartTime = performance.now();
@@ -240,7 +285,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     try {
       const response = await apiFetch('/v1/chat/completions', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Request-ID': requestId },
         signal: controller.signal,
         body: JSON.stringify({
           messages: historyMessages,
@@ -265,7 +310,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         const errText = await response.text().catch(() => '');
         let serverMsg = '';
         try { serverMsg = JSON.parse(errText)?.message || JSON.parse(errText)?.error || ''; } catch { /* not JSON */ }
-        throw new Error(`HTTP ${response.status}${serverMsg ? `: ${serverMsg}` : ''}${!serverMsg && errText ? `: ${errText.slice(0, 200)}` : ''}`);
+        const requestId = response.headers.get('X-JXAI-Request-ID');
+        throw new Error(`HTTP ${response.status}${serverMsg ? `: ${serverMsg}` : ''}${!serverMsg && errText ? `: ${errText.slice(0, 200)}` : ''}${requestId ? ` (request ${requestId})` : ''}`);
       }
       if (!response.body) throw new Error('No readable stream');
       const reader = response.body.getReader();
@@ -349,6 +395,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       }
     } finally {
       abortControllerRef.current = null;
+      if (activeRequestIdRef.current === requestId) activeRequestIdRef.current = null;
       setIsStreaming(false);
       setCollapsedReasoning(prev => ({ ...prev, [assistantMsgId]: true }));
       if (onRefreshHealth) onRefreshHealth();
@@ -360,6 +407,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     if ((!input.trim() && attachedFiles.length === 0) || isStreaming) return;
     const isContinue = input.trim().toLowerCase() === 'continue' && attachedFiles.length === 0;
     const activeSlot = currentSlot;
+    followOutputRef.current = true;
 
     let finalUserContent = input.trim();
     if (attachedFiles.length > 0) {
@@ -589,10 +637,20 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   };
   const sandboxHtml =
     sandboxOverride ?? (lastAssistantMessage ? extractCodeForSandbox(lastAssistantMessage.content) : '');
+  const searchTerm = sessionSearch.trim().toLocaleLowerCase();
+  const filteredSessions = sessions.filter(session => {
+    if (!searchTerm) return true;
+    if (session.title.toLocaleLowerCase().includes(searchTerm)) return true;
+    return (messagesBySlot[session.slotId] || []).some(message =>
+      message.content.toLocaleLowerCase().includes(searchTerm) ||
+      (message.reasoning_content || '').toLocaleLowerCase().includes(searchTerm)
+    );
+  });
+  const starterPrompts = ['Explain MoE routing', 'Summarize a code file', 'Create an interactive HTML widget'];
 
   return (
     <div
-      className="flex h-full w-full bg-[#0b0f19]"
+      className={`jxai-chat-workspace ${showSessions && isNarrowLayout ? 'has-session-drawer' : ''} ${showPreview ? 'has-preview' : ''}`}
       onDragOver={e => e.preventDefault()}
       onDrop={e => {
         e.preventDefault();
@@ -601,11 +659,11 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     >
       {/* Collapsible Session History Sidebar */}
       {showSessions && (
-        <div className="w-60 h-full border-r border-slate-800/80 bg-slate-950/60 flex flex-col">
+        <div className={`jxai-session-panel ${isNarrowLayout ? 'is-drawer' : ''}`}>
+          {isNarrowLayout && <button className="jxai-drawer-backdrop" aria-label="Close conversation list" onClick={() => setShowSessions(false)} />}
+          <div className="jxai-session-panel-inner">
           <div className="h-14 px-4 border-b border-slate-800/80 flex items-center justify-between">
-            <span className="text-xs font-bold uppercase tracking-wider font-mono text-slate-300">
-              Sessions
-            </span>
+            <div><span className="jxai-eyebrow">LIBRARY</span><span className="jxai-panel-title">Conversations</span></div>
             <div className="flex items-center space-x-1">
               <button
                 onClick={onNewChat}
@@ -624,14 +682,25 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             </div>
           </div>
 
+          <label className="relative px-2 pt-2">
+            <Search className="absolute left-4 top-4 w-3.5 h-3.5 text-slate-500 pointer-events-none" aria-hidden="true" />
+            <input
+              type="search"
+              value={sessionSearch}
+              onChange={event => setSessionSearch(event.target.value)}
+              aria-label="Search conversations"
+              placeholder="Search conversations"
+              className="w-full h-8 pl-8 pr-2 rounded-md bg-slate-900 border border-slate-800 text-xs text-slate-200 placeholder:text-slate-600 focus:outline-none focus:border-blue-500"
+            />
+          </label>
+
           <div className="flex-1 overflow-y-auto p-2.5 space-y-1">
-            {sessions.map(sess => {
+            {filteredSessions.map(sess => {
               const isActive = sess.slotId === currentSlot;
               return (
                 <div
                   key={sess.slotId}
-                  onClick={() => void onSelectSlot(sess.slotId)}
-                  className={`group flex items-center justify-between px-3 py-2 rounded-xl cursor-pointer transition-colors text-xs ${
+                  className={`group flex items-center justify-between px-2 py-1.5 rounded-lg transition-colors text-xs ${
                     isActive
                       ? 'bg-blue-600/20 border border-blue-500/40 text-slate-100'
                       : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200 border border-transparent'
@@ -661,17 +730,22 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                         }
                         setRenamingSlotId(null);
                       }}
-                      className="flex-1 bg-slate-900 border border-blue-500 rounded px-1.5 py-0.5 text-xs text-slate-100 focus:outline-none mr-1"
+                      className="min-w-0 flex-1 bg-slate-900 border border-blue-500 rounded px-1.5 py-1 text-xs text-slate-100 focus:outline-none mr-1"
                     />
                   ) : (
-                    <div className="truncate pr-2">
+                    <button
+                      type="button"
+                      onClick={() => void onSelectSlot(sess.slotId)}
+                      aria-current={isActive ? 'page' : undefined}
+                      className="min-w-0 flex-1 text-left truncate pr-2 rounded-sm focus-visible:outline focus-visible:outline-1 focus-visible:outline-blue-400"
+                    >
                       <div className="font-medium truncate">{sess.title}</div>
                       <div className="text-[10px] font-mono text-slate-500">
                         {sess.cacheSlot === undefined ? 'KV cache pending' : `KV Slot #${sess.cacheSlot}`}
                       </div>
-                    </div>
+                    </button>
                   )}
-                  <div className="flex items-center space-x-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
+                  <div className="flex items-center space-x-0.5 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity">
                     <button
                       onClick={e => {
                         e.stopPropagation();
@@ -697,9 +771,36 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 </div>
               );
             })}
+            {filteredSessions.length === 0 && (
+              <p className="px-2 py-4 text-center text-[11px] text-slate-500">No matching conversations</p>
+            )}
           </div>
 
           <div className="p-3 border-t border-slate-800/80 flex items-center justify-between space-x-2">
+            <input
+              ref={importInputRef}
+              type="file"
+              accept="application/json,.json"
+              className="hidden"
+              onChange={async event => {
+                const file = event.currentTarget.files?.[0];
+                event.currentTarget.value = '';
+                if (!file) return;
+                try {
+                  await onImportChat(file.size > 5 * 1024 * 1024 ? null : JSON.parse(await file.text()));
+                } catch {
+                  await onImportChat(null);
+                }
+              }}
+            />
+            <button
+              onClick={() => importInputRef.current?.click()}
+              className="p-2 rounded-lg bg-slate-900 border border-slate-800 text-slate-300 hover:bg-slate-800"
+              title="Import conversation JSON"
+              aria-label="Import conversation JSON"
+            >
+              <Upload className="w-3.5 h-3.5" />
+            </button>
             <button
               onClick={() => handleExportSession('md')}
               className="flex-1 py-1.5 px-2 rounded-lg bg-slate-900 border border-slate-800 text-[11px] font-mono text-slate-300 hover:bg-slate-800 flex items-center justify-center space-x-1"
@@ -717,13 +818,14 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               <span>.json</span>
             </button>
           </div>
+          </div>
         </div>
       )}
 
       {/* Main Chat Stream */}
-      <div className="flex flex-col flex-1 h-full min-w-0 border-r border-slate-800/80">
+      <div className="jxai-chat-main">
         {/* Top Chat Bar */}
-        <div className="h-14 px-4 border-b border-slate-800/80 flex items-center justify-between bg-slate-900/40 backdrop-blur-md">
+        <div className="jxai-chat-toolbar">
           <div className="flex items-center space-x-3">
             {!showSessions && (
               <button
@@ -734,13 +836,13 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 <PanelLeftOpen className="w-4 h-4" />
               </button>
             )}
-            <div className="flex items-center space-x-2">
+            <div className="flex items-center space-x-2 min-w-0">
               {health?.status === 'ok' ? (
-                <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" title="Native engine connected"></span>
+                <span className="w-2.5 h-2.5 shrink-0 rounded-full bg-emerald-400 animate-pulse" title="Native engine connected"></span>
               ) : (
                 <>
-                  <span className="w-2.5 h-2.5 rounded-full bg-red-500" title="Native engine unreachable"></span>
-                  <span className="text-[11px] font-mono text-red-400">Engine unreachable — run ./start_jxai.sh</span>
+                  <span className="w-2.5 h-2.5 shrink-0 rounded-full bg-red-500" title="Native engine unreachable"></span>
+                  <span className="jxai-toolbar-subtitle">Engine offline</span>
                 </>
               )}
               {models.length > 0 ? (
@@ -768,17 +870,17 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   {isSwitchingModel && <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-400" />}
                 </div>
               ) : (
-                <span className="font-semibold text-sm text-slate-200">
+                <span className="font-semibold text-sm text-slate-200 truncate">
                   {health?.model_name || t.chatTitle}
                 </span>
               )}
             </div>
-            <span className="text-xs px-2 py-0.5 rounded bg-slate-800 border border-slate-700/60 text-slate-400 font-mono">
+            <span className="jxai-toolbar-chip">
               {health?.architecture || 'qwen2'}
             </span>
           </div>
 
-          <div className="flex items-center space-x-3 text-xs font-mono text-slate-400">
+          <div className="jxai-toolbar-metrics">
             <div className="flex items-center space-x-1.5" title="VRAM Backbone Residency">
               <Cpu className="w-3.5 h-3.5 text-indigo-400" />
               <span>{t.vram}: {health?.tiers.vram_experts ?? '–'}</span>
@@ -793,7 +895,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             </div>
             <button
               onClick={handleClearCurrentSlot}
-              className="flex items-center space-x-1.5 px-2 py-1 rounded-lg bg-slate-900 border border-slate-800 hover:border-emerald-500/40 text-emerald-400 transition-colors"
+              className="jxai-toolbar-slot"
               title="Click to clear active KV-cache slot"
             >
               <Layers className="w-3.5 h-3.5" />
@@ -802,18 +904,75 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 {slotStats ? ` (${slotStats.seq_pos}t)` : ''}
               </span>
             </button>
+            <button
+              type="button"
+              onClick={() => setShowTelemetry(prev => !prev)}
+              className={`jxai-toolbar-toggle ${showTelemetry ? 'is-active' : ''}`}
+              title="Toggle engine metrics"
+              aria-label="Toggle engine metrics"
+            >
+              <Gauge size={15} />
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowPreview(prev => !prev)}
+              className={`jxai-toolbar-toggle ${showPreview ? 'is-active' : ''}`}
+              title="Toggle interactive preview"
+              aria-label="Toggle interactive preview"
+            >
+              <Code size={15} />
+            </button>
           </div>
         </div>
 
+        {showTelemetry && health && (
+          <div className="jxai-telemetry-strip">
+            <span><strong>{health.active_slots}</strong> active slots</span>
+            <span><strong>{health.queued_requests}</strong> queued</span>
+            <span><strong>{health.tiers.cache_hits}</strong> cache hits</span>
+            <span><strong>{health.tiers.io_ops}</strong> I/O ops</span>
+          </div>
+        )}
+
         {/* Message Feed */}
-        <div className="flex-1 overflow-y-auto p-6 space-y-6">
-          {messages.map(msg => (
+        <div
+          ref={messagesFeedRef}
+          className="jxai-message-feed"
+          onScroll={event => {
+            const target = event.currentTarget;
+            const atBottom = target.scrollHeight - target.scrollTop - target.clientHeight < 72;
+            followOutputRef.current = atBottom;
+            setShowJumpToLatest(!atBottom);
+          }}
+        >
+          {messages.length === 1 && messages[0]?.id === 'welcome' && (
+            <div className="jxai-welcome-card">
+              <span className="jxai-welcome-kicker">READY WHEN YOU ARE</span>
+              <h2>{messages[0].content}</h2>
+              <p>Ask a question, attach a file, or start with one of these prompts.</p>
+              <div className="jxai-starter-prompts">
+                {starterPrompts.map(prompt => (
+                  <button
+                    key={prompt}
+                    type="button"
+                    onClick={() => {
+                      setInput(prompt);
+                      requestAnimationFrame(() => textareaRef.current?.focus());
+                    }}
+                  >
+                    {prompt}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+          {messages.filter(msg => msg.id !== 'welcome' || messages.length > 1).map(msg => (
             <div
               key={msg.id}
               className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
             >
               <div
-                className={`max-w-[85%] rounded-2xl px-5 py-4 ${
+                className={`jxai-message-bubble max-w-[85%] rounded-2xl px-5 py-4 ${
                   msg.role === 'user'
                     ? 'bg-gradient-to-r from-blue-600 to-indigo-600 text-white shadow-lg shadow-indigo-500/10'
                     : 'bg-slate-900/90 border border-slate-800/80 text-slate-200 shadow-xl'
@@ -847,7 +1006,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 {/* User / Assistant Content */}
                 {msg.role === 'user' ? (
                   editingMsgId === msg.id ? (
-                    <div className="space-y-2 min-w-[320px]">
+                    <div className="space-y-2 min-w-0 w-full">
                       <textarea
                         rows={3}
                         value={editingText}
@@ -979,10 +1138,24 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             </div>
           ))}
           <div ref={messagesEndRef} />
+          {showJumpToLatest && (
+            <button
+              type="button"
+              className="jxai-jump-latest"
+              onClick={() => {
+                followOutputRef.current = true;
+                setShowJumpToLatest(false);
+                messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+              }}
+            >
+              <ChevronDown className="w-3.5 h-3.5" />
+              Jump to latest
+            </button>
+          )}
         </div>
 
         {/* Multi-Line Composer + File Attachment Pills */}
-        <div className="p-4 border-t border-slate-800/80 bg-slate-900/30 space-y-2.5">
+        <div className="jxai-composer space-y-2.5">
           {attachedFiles.length > 0 && (
             <div className="flex flex-wrap gap-2">
               {attachedFiles.map((file, idx) => (
@@ -1009,7 +1182,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               e.preventDefault();
               handleSend();
             }}
-            className="flex items-end space-x-2.5"
+            className="jxai-composer-form flex items-end space-x-2.5"
           >
             <input
               ref={fileInputRef}
@@ -1048,7 +1221,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 }
               }}
               placeholder={`${t.typePrompt} (Shift+Enter for newline)`}
-              className="flex-1 bg-slate-900/90 border border-slate-700/80 rounded-xl px-4 py-3 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/50 focus:border-blue-500 font-sans resize-none leading-relaxed max-h-[180px]"
+              className="jxai-composer-input flex-1 bg-slate-900/90 border border-slate-700/80 rounded-xl px-4 py-3 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/50 focus:border-blue-500 font-sans resize-none leading-relaxed max-h-[180px]"
               disabled={isStreaming}
             />
 
@@ -1082,7 +1255,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       </div>
 
       {/* Interactive HTML/SVG Preview Sandbox Panel */}
-      <div className="w-96 flex flex-col h-full bg-[#080b13] border-l border-slate-800/80">
+      {showPreview && <aside className="jxai-preview-panel">
         <div className="h-14 px-4 border-b border-slate-800/80 flex items-center justify-between">
           <div className="flex items-center space-x-2 text-sm font-semibold text-slate-200">
             <Code className="w-4 h-4 text-blue-400" />
@@ -1133,7 +1306,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             </div>
           )}
         </div>
-      </div>
+      </aside>}
       {/* Hugging Face GGUF Model Pull Modal */}
       {isPullOpen && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-6">

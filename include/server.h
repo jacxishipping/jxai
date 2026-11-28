@@ -4,7 +4,10 @@
 #include "diffusion.h"
 #include <string>
 #include <atomic>
+#include <chrono>
+#include <memory>
 #include <mutex>
+#include <unordered_map>
 
 namespace moe {
 
@@ -100,7 +103,23 @@ public:
     void stop();
 
 private:
+    struct RequestState {
+        std::string id;
+        std::atomic<bool> cancel_requested{false};
+        std::mutex mutex;
+        std::string status = "running";
+        std::string phase = "accepted";
+        uint32_t completed = 0;
+        uint32_t total = 0;
+        std::chrono::steady_clock::time_point started_at = std::chrono::steady_clock::now();
+    };
+
     void handle_client(uintptr_t client_sock);
+    std::shared_ptr<RequestState> register_request(const std::string& id);
+    std::shared_ptr<RequestState> find_request(const std::string& id);
+    void update_request_progress(const std::shared_ptr<RequestState>& request,
+                                 const char* phase, uint32_t completed, uint32_t total);
+    void finish_request(const std::shared_ptr<RequestState>& request);
     // Returns true when the request was fully handled via upstream proxy.
     bool proxy_to_llama(uintptr_t client_sock, const std::string& method,
                         const std::string& path, const std::string& headers,
@@ -117,7 +136,10 @@ private:
     // moe_config.json "cors_origins"). Empty = same-origin only.
     std::string cors_origins_;
     std::atomic<bool> running_{false};
+    // Includes accepted connections reserved for a worker and active workers.
     std::atomic<uint32_t> active_requests_{0};
+    std::mutex requests_mutex_;
+    std::unordered_map<std::string, std::shared_ptr<RequestState>> requests_;
     // One mutex per user KV slot (0-63). generate_stream() reuses a slot's
     // KV cache across its LCP computation, prefill and decode, and assumes
     // the caller serializes generations on the same slot; two concurrent

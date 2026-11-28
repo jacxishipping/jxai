@@ -56,7 +56,7 @@ export const ProfilerDashboard: React.FC<ProfilerDashboardProps> = ({ health, t 
   const maxTps = Math.max(10, ...samples.map(s => s.tok_per_sec));
 
   return (
-    <div className="flex flex-col h-full w-full bg-[#080b13] p-8 overflow-y-auto">
+    <div className="jxai-data-workspace flex flex-col h-full w-full bg-[#080b13] p-4 sm:p-6 lg:p-8 overflow-y-auto">
       {/* Header */}
       <div className="flex items-center justify-between mb-8">
         <div>
@@ -81,7 +81,7 @@ export const ProfilerDashboard: React.FC<ProfilerDashboardProps> = ({ health, t 
       </div>
 
       {/* Top 4 Metric Cards */}
-      <div className="grid grid-cols-4 gap-6 mb-8">
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 md:gap-4 mb-6 md:mb-8">
         <div className="p-5 rounded-2xl bg-slate-900/60 border border-slate-800/80 shadow-lg">
           <div className="flex items-center justify-between text-xs text-slate-400 mb-2 font-mono">
             <span>Wall-Clock Step</span>
@@ -234,7 +234,7 @@ export const ProfilerDashboard: React.FC<ProfilerDashboardProps> = ({ health, t 
         </div>
 
         {slotsData && slotsData.slots.length > 0 ? (
-          <div className="grid grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3 md:gap-4">
             {slotsData.slots.map(slot => (
               <div
                 key={slot.slot_id}

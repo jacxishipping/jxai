@@ -16,6 +16,19 @@ function isMessage(value) {
     (value.reasoning_content === undefined || typeof value.reasoning_content === 'string');
 }
 
+export function parseChatExport(value) {
+  if (!value || typeof value !== 'object' || !Array.isArray(value.messages) ||
+      value.messages.length > 1000) return null;
+  const messages = value.messages.filter(isMessage);
+  if (messages.length !== value.messages.length || messages.length === 0) return null;
+  return {
+    title: typeof value.title === 'string' && value.title.trim()
+      ? value.title.trim().slice(0, 120)
+      : 'Imported conversation',
+    messages
+  };
+}
+
 export function loadChatState(storage, now = Date.now()) {
   const sessionsResult = readStoredJsonResult(storage, SESSIONS_STORAGE_KEY, null,
     value => Array.isArray(value) && value.every(isSession));

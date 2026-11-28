@@ -124,7 +124,7 @@ Validated in the sampler/transformer layer (`validate_sampler_config`,
 | `max_new_tokens` | ≤ 16,384. Larger → rejected (no tokens). |
 | Draft tokens (speculative) | ≤ 64. More, or an out-of-vocab draft token, → empty verification result (draft not accepted). |
 | Empty logits | Generation stops (no token-0 loop). All-NaN logits → token 0. |
-| Cancellation | `on_token` returning false stops the run; the decoder-tail flush is suppressed after a cancel (Test 1f asserts exactly one callback invocation). |
+| Cancellation | `on_token` returning false stops the run; the decoder-tail flush is suppressed after a cancel (Test 1f asserts exactly one callback invocation). HTTP callers can also cancel with `DELETE /v1/requests/{id}` and inspect phase/progress with `GET`; disconnected streams stop at a generation boundary. |
 | Seed | `SamplerConfig.seed` (default 42); per-thread RNG, seeded lazily. |
 
 Server-side validation also exists in `src/server.cpp`

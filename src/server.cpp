@@ -6,6 +6,7 @@
 #include <ws2tcpip.h>
 #pragma comment(lib, "ws2_32.lib")
 #else
+#include <poll.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -24,8 +25,10 @@
 #include <iostream>
 #include <sstream>
 #include <thread>
+#include <functional>
 #include <algorithm>
 #include <filesystem>
+#include <chrono>
 #if defined(_OPENMP)
 #include <omp.h>
 #endif
@@ -33,6 +36,12 @@
 namespace moe {
 
 namespace {
+
+template <typename F>
+struct ScopeExit {
+    F fn;
+    ~ScopeExit() { fn(); }
+};
 
 void close_sock(uintptr_t s) {
 #ifdef _WIN32
@@ -54,6 +63,28 @@ bool send_all(uintptr_t s, const char* data, size_t len) {
         sent += static_cast<size_t>(n);
     }
     return true;
+}
+
+bool peer_disconnected(uintptr_t s) {
+#ifdef _WIN32
+    fd_set readable;
+    FD_ZERO(&readable);
+    SOCKET sock = static_cast<SOCKET>(s);
+    FD_SET(sock, &readable);
+    timeval timeout{0, 0};
+    int ready = select(0, &readable, nullptr, nullptr, &timeout);
+    if (ready <= 0) return false;
+    char byte = 0;
+    int count = ::recv(sock, &byte, 1, MSG_PEEK);
+#else
+    int sock = static_cast<int>(s);
+    pollfd descriptor{sock, POLLIN, 0};
+    int ready = ::poll(&descriptor, 1, 0);
+    if (ready <= 0) return false;
+    char byte = 0;
+    int count = static_cast<int>(::recv(sock, &byte, 1, MSG_PEEK | MSG_DONTWAIT));
+#endif
+    return count <= 0;
 }
 
 // Request limits (DoS bounds). A request larger than the body cap is
@@ -700,11 +731,13 @@ std::string mime_type_for_path(const std::string& path) {
 // Previously every response sent `Access-Control-Allow-Origin: *`, which
 // let any website call the engine's mutating API from a browser.
 thread_local std::string g_allowed_origin;
+thread_local std::string g_request_id;
 
 std::string cors_response_header() {
     if (g_allowed_origin.empty()) return "";
     return "Access-Control-Allow-Origin: " + g_allowed_origin + "\r\n"
-           "Vary: Origin\r\n";
+           "Vary: Origin\r\n"
+           "Access-Control-Expose-Headers: X-JXAI-Request-ID\r\n";
 }
 
 void send_http_json(uintptr_t sock, int status_code, const std::string& status_text, const std::string& json_body) {
@@ -712,6 +745,7 @@ void send_http_json(uintptr_t sock, int status_code, const std::string& status_t
     hdr << "HTTP/1.1 " << status_code << " " << status_text << "\r\n"
         << "Content-Type: application/json; charset=utf-8\r\n"
         << cors_response_header()
+        << "X-JXAI-Request-ID: " << g_request_id << "\r\n"
         << "Content-Length: " << json_body.size() << "\r\n"
         << "Connection: close\r\n\r\n";
     std::string h = hdr.str();
@@ -899,6 +933,7 @@ std::string header_value(const std::string& headers, const std::string& name) {
 bool route_requires_auth(const std::string& method, const std::string& path) {
     if (method == "POST" || method == "DELETE") {
         if (path == "/v1/models/load" || path == "/v1/models/pull") return true;
+        if (method == "DELETE" && path.starts_with("/v1/requests/")) return true;
         if (path == "/v1/config" || path == "/api/config") return true;
         if (path == "/v1/slots/clear" || path.starts_with("/v1/slots/")) return true;
         if (path == "/v1/chat/completions" || path == "/v1/completions" ||
@@ -1023,6 +1058,74 @@ void HttpServer::set_llama_upstream(const std::string& host, uint16_t port,
     llama_upstream_port_ = port;
     llama_backend_label_ = backend_label;
     llama_using_gpu_ = using_gpu;
+}
+
+std::shared_ptr<HttpServer::RequestState> HttpServer::register_request(const std::string& requested_id) {
+    std::lock_guard<std::mutex> lock(requests_mutex_);
+    const auto now = std::chrono::steady_clock::now();
+    for (auto it = requests_.begin(); it != requests_.end();) {
+        bool expired = false;
+        {
+            std::lock_guard<std::mutex> state_lock(it->second->mutex);
+            expired = it->second->status != "running" &&
+                now - it->second->started_at > std::chrono::minutes(5);
+        }
+        if (expired) it = requests_.erase(it);
+        else ++it;
+    }
+
+    std::string id = requested_id;
+    if (requests_.find(id) != requests_.end()) {
+        const std::string base = "jxai-" + std::to_string(now_us());
+        id = base;
+        uint32_t suffix = 1;
+        while (requests_.find(id) != requests_.end()) id = base + "-" + std::to_string(suffix++);
+    }
+
+    auto request = std::make_shared<RequestState>();
+    request->id = id;
+    request->started_at = now;
+    requests_[id] = request;
+
+    while (requests_.size() > 512) {
+        auto oldest = requests_.end();
+        for (auto it = requests_.begin(); it != requests_.end(); ++it) {
+            std::lock_guard<std::mutex> state_lock(it->second->mutex);
+            if (it->second->status != "running" &&
+                (oldest == requests_.end() || it->second->started_at < oldest->second->started_at)) {
+                oldest = it;
+            }
+        }
+        if (oldest == requests_.end()) break;
+        requests_.erase(oldest);
+    }
+    return request;
+}
+
+std::shared_ptr<HttpServer::RequestState> HttpServer::find_request(const std::string& id) {
+    std::lock_guard<std::mutex> lock(requests_mutex_);
+    auto it = requests_.find(id);
+    return it == requests_.end() ? nullptr : it->second;
+}
+
+void HttpServer::update_request_progress(const std::shared_ptr<RequestState>& request,
+                                         const char* phase, uint32_t completed, uint32_t total) {
+    if (!request) return;
+    std::lock_guard<std::mutex> lock(request->mutex);
+    if (request->status != "running") return;
+    request->phase = phase ? phase : "running";
+    request->completed = completed;
+    request->total = total;
+}
+
+void HttpServer::finish_request(const std::shared_ptr<RequestState>& request) {
+    if (!request) return;
+    std::lock_guard<std::mutex> lock(request->mutex);
+    if (request->status == "running") {
+        request->status = request->cancel_requested.load() ? "cancelled" : "completed";
+        if (request->status == "cancelled") request->phase = "cancelled";
+        else request->phase = "completed";
+    }
 }
 
 bool HttpServer::proxy_to_llama(uintptr_t client_sock, const std::string& method,
@@ -1246,24 +1349,29 @@ bool HttpServer::start(uint16_t port, std::string& err_msg,
         }
         uintptr_t client_sock = static_cast<uintptr_t>(cs);
 #endif
-        // Bounded concurrency: each connection gets a detached thread, so
-        // an unbounded accept loop is a thread-exhaustion DoS. Past the
-        // cap the socket is closed immediately (the client sees a reset,
-        // not a hang). active_requests_ is incremented in handle_client.
-        if (active_requests_.load() >= kMaxConcurrentRequests) {
+        // Reserve before spawning so simultaneous accepts cannot exceed the
+        // worker cap before their threads enter handle_client().
+        uint32_t active = active_requests_.load();
+        while (active < kMaxConcurrentRequests &&
+               !active_requests_.compare_exchange_weak(active, active + 1)) {}
+        if (active >= kMaxConcurrentRequests) {
             close_sock(client_sock);
             continue;
         }
-        std::thread([this, client_sock]() {
-            handle_client(client_sock);
-        }).detach();
+        try {
+            std::thread([this, client_sock]() {
+                handle_client(client_sock);
+            }).detach();
+        } catch (...) {
+            active_requests_--;
+            close_sock(client_sock);
+        }
     }
 
     return true;
 }
 
 void HttpServer::handle_client(uintptr_t client_sock) {
-    active_requests_++;
     struct Guard {
         std::atomic<uint32_t>& cnt;
         uintptr_t s;
@@ -1399,7 +1507,27 @@ void HttpServer::handle_client(uintptr_t client_sock) {
     {
         std::string headers = req.substr(0, header_end);
         g_allowed_origin = cors_allowed_origin(header_value(headers, "Origin"), cors_origins_);
+        std::string requested_id = header_value(headers, "X-Request-ID");
+        const bool valid_id = !requested_id.empty() && requested_id.size() <= 64 &&
+            std::all_of(requested_id.begin(), requested_id.end(), [](unsigned char c) {
+                return std::isalnum(c) || c == '-' || c == '_';
+            });
+        g_request_id = valid_id ? requested_id : "jxai-" + std::to_string(now_us());
     }
+    auto request_state = register_request(g_request_id);
+    g_request_id = request_state->id;
+    ScopeExit request_finalizer{[this, request_state] { finish_request(request_state); }};
+    auto generation_control = [this, client_sock, request_state](const char* phase,
+                                                                 uint32_t completed,
+                                                                 uint32_t total) {
+        if (request_state->cancel_requested.load()) return false;
+        update_request_progress(request_state, phase, completed, total);
+        if (peer_disconnected(client_sock)) {
+            request_state->cancel_requested = true;
+            return false;
+        }
+        return true;
+    };
 
     if (method == "OPTIONS") {
         // Preflight: only allowed origins get the CORS headers. A
@@ -1416,7 +1544,7 @@ void HttpServer::handle_client(uintptr_t client_sock) {
         hdr << "HTTP/1.1 200 OK\r\n"
             << cors_response_header()
             << "Access-Control-Allow-Methods: GET, POST, OPTIONS, DELETE\r\n"
-            << "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key\r\n"
+            << "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, X-Request-ID\r\n"
             << "Content-Length: 2\r\n"
             << "Connection: close\r\n\r\n{}";
         std::string h = hdr.str();
@@ -1448,6 +1576,59 @@ void HttpServer::handle_client(uintptr_t client_sock) {
         !json_is_valid_object(body)) {
         send_http_json(client_sock, 400, "Bad Request",
                        "{\"error\":\"invalid_json\",\"message\":\"Request body must be a well-formed JSON object.\"}");
+        return;
+    }
+
+    // Native generation requests can be inspected and cancelled by the ID
+    // returned in X-JXAI-Request-ID. Completed entries are retained briefly
+    // so callers can observe the terminal state after a streamed response.
+    const std::string request_path_prefix = "/v1/requests/";
+    if (path.starts_with(request_path_prefix)) {
+        const std::string target_id = path.substr(request_path_prefix.size());
+        const bool valid_target = !target_id.empty() && target_id.size() <= 64 &&
+            std::all_of(target_id.begin(), target_id.end(), [](unsigned char c) {
+                return std::isalnum(c) || c == '-' || c == '_';
+            });
+        if (!valid_target) {
+            send_http_json(client_sock, 400, "Bad Request",
+                           "{\"error\":\"invalid_request_id\",\"message\":\"Request IDs may contain only letters, digits, hyphens, and underscores.\"}");
+            return;
+        }
+        auto target = find_request(target_id);
+        if (!target) {
+            send_http_json(client_sock, 404, "Not Found",
+                           "{\"error\":\"request_not_found\",\"message\":\"The request ID is unknown or has expired.\"}");
+            return;
+        }
+        if (method == "DELETE") {
+            bool running = false;
+            {
+                std::lock_guard<std::mutex> lock(target->mutex);
+                running = target->status == "running";
+                if (running) target->cancel_requested = true;
+            }
+            send_http_json(client_sock, running ? 202 : 200, running ? "Accepted" : "OK",
+                           std::string("{\"id\":\"") + json_escape(target_id) +
+                           "\",\"cancel_requested\":" + (running ? "true" : "false") + "}");
+            return;
+        }
+        if (method == "GET") {
+            std::lock_guard<std::mutex> lock(target->mutex);
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - target->started_at).count();
+            std::ostringstream js;
+            js << "{\"id\":\"" << json_escape(target->id)
+               << "\",\"status\":\"" << json_escape(target->status)
+               << "\",\"phase\":\"" << json_escape(target->phase)
+               << "\",\"completed\":" << target->completed
+               << ",\"total\":" << target->total
+               << ",\"cancel_requested\":" << (target->cancel_requested.load() ? "true" : "false")
+               << ",\"elapsed_ms\":" << elapsed << "}";
+            send_http_json(client_sock, 200, "OK", js.str());
+            return;
+        }
+        send_http_json(client_sock, 405, "Method Not Allowed",
+                       "{\"error\":\"method_not_allowed\",\"message\":\"Use GET to inspect or DELETE to cancel a request.\"}");
         return;
     }
 
@@ -1633,6 +1814,7 @@ void HttpServer::handle_client(uintptr_t client_sock) {
                 << "Content-Type: text/event-stream; charset=utf-8\r\n"
                 << "Cache-Control: no-cache\r\n"
                 << "Connection: close\r\n"
+                << "X-JXAI-Request-ID: " << g_request_id << "\r\n"
                 << cors_response_header() << "\r\n";
         std::string hstr = sse_hdr.str();
         if (!send_all(client_sock, hstr.data(), hstr.size())) return;
@@ -2138,7 +2320,8 @@ void HttpServer::handle_client(uintptr_t client_sock) {
                 },
                 continue_asst,
                 speculative,
-                draft_count
+                draft_count,
+                generation_control
             );
             std::vector<ParsedToolCall> calls = parse_tool_calls_from_text(content_acc, tools);
             const std::string cmpl_id = "chatcmpl-moe-" + std::to_string(now_us());
@@ -2179,6 +2362,7 @@ void HttpServer::handle_client(uintptr_t client_sock) {
                     << "Content-Type: text/event-stream; charset=utf-8\r\n"
                     << "Cache-Control: no-cache\r\n"
                     << "Connection: keep-alive\r\n"
+                    << "X-JXAI-Request-ID: " << g_request_id << "\r\n"
                     << cors_response_header() << "\r\n";
             std::string hstr = sse_hdr.str();
             if (!send_all(client_sock, hstr.data(), hstr.size())) return;
@@ -2225,7 +2409,8 @@ void HttpServer::handle_client(uintptr_t client_sock) {
                 },
                 continue_asst,
                 speculative,
-                draft_count
+                draft_count,
+                generation_control
             );
 
             std::ostringstream js;
@@ -2259,6 +2444,7 @@ void HttpServer::handle_client(uintptr_t client_sock) {
                 << "Content-Type: text/event-stream; charset=utf-8\r\n"
                 << "Cache-Control: no-cache\r\n"
                 << "Connection: keep-alive\r\n"
+                << "X-JXAI-Request-ID: " << g_request_id << "\r\n"
                 << cors_response_header() << "\r\n";
         std::string hstr = sse_hdr.str();
         if (!send_all(client_sock, hstr.data(), hstr.size())) return;
@@ -2297,7 +2483,8 @@ void HttpServer::handle_client(uintptr_t client_sock) {
             },
             continue_asst,
             speculative,
-            draft_count
+            draft_count,
+            generation_control
         );
 
         // Only emit synthetic HTML/SVG fallback snippet on tiny forged test models when the model did not emit HTML/SVG itself

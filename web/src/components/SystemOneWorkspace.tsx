@@ -62,7 +62,7 @@ export const SystemOneWorkspace: React.FC<SystemOneWorkspaceProps> = ({ t }) => 
   };
 
   return (
-    <div className="flex h-full w-full bg-[#080b13] p-8 overflow-y-auto">
+    <div className="jxai-data-workspace flex h-full w-full bg-[#080b13] p-4 sm:p-6 lg:p-8 overflow-y-auto">
       <div className="max-w-4xl mx-auto w-full flex flex-col space-y-6">
         {/* Header */}
         <div>

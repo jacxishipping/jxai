@@ -103,9 +103,9 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({ t }) => {
   };
 
   return (
-    <div className="flex h-full w-full bg-[#080b13] overflow-hidden flex-col lg:flex-row">
+    <div className="jxai-data-workspace flex h-full w-full bg-[#080b13] overflow-y-auto lg:overflow-hidden flex-col lg:flex-row">
       {/* Settings Sidebar */}
-      <div className="w-full lg:w-80 h-full border-r border-slate-800/80 bg-slate-900/40 p-6 flex flex-col space-y-5 overflow-y-auto shrink-0">
+      <div className="w-full lg:w-80 h-auto lg:h-full border-r border-slate-800/80 bg-slate-900/40 p-4 sm:p-6 flex flex-col space-y-5 overflow-y-auto shrink-0">
         <div className="flex items-center space-x-2.5">
           <div className="p-2 rounded-xl bg-pink-950/60 border border-pink-800/40 text-pink-400">
             <ImageIcon className="w-5 h-5" />
@@ -140,7 +140,7 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({ t }) => {
               <span>{t.resolution}</span>
               <span className="text-pink-400 font-bold">{width}x{height}</span>
             </div>
-            <div className="grid grid-cols-3 gap-1.5 mb-2">
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 mb-2">
               {resolutionPresets.map(preset => (
                 <button
                   key={preset.label}
@@ -239,7 +239,7 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({ t }) => {
       </div>
 
       {/* Main Canvas & Progressive Step Previews */}
-      <div className="flex-1 h-full p-8 overflow-y-auto flex flex-col items-center justify-center">
+      <div className="flex-1 min-h-[50vh] lg:min-h-0 h-auto lg:h-full p-4 sm:p-6 lg:p-8 overflow-y-auto flex flex-col items-center justify-center">
         {result ? (
           <div className="flex flex-col items-center space-y-6 max-w-3xl w-full">
             {/* Final Render with Lightbox Zoom Trigger */}
@@ -278,7 +278,7 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({ t }) => {
                 <span>Latent Preview Steps (illustrative)</span>
                 <span className="text-pink-400 font-normal">Completed in {result.elapsed_ms.toFixed(1)} ms</span>
               </div>
-              <div className="grid grid-cols-4 gap-4">
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 md:gap-4">
                 {result.previews.map((prev, idx) => (
                   <div key={idx} className="flex flex-col items-center space-y-1.5">
                     <img

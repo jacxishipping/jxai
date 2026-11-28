@@ -43,6 +43,28 @@ jobs:
           test "$rc" -eq 1
           grep -qi "TTY\|tty\|interactive" term.err
 
+  engine-sanitizers:
+    name: engine ASan and UBSan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake g++
+      - name: Configure with sanitizers
+        run: >-
+          cmake -S . -B build-sanitized -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+      - name: Build native engine
+        run: cmake --build build-sanitized -j"$(nproc)" --target moe_engine
+      - name: Run parser, loader, and engine verification suite
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: ./build-sanitized/moe_engine test
+
   web:
     name: web npm test
     runs-on: ubuntu-latest
@@ -60,6 +82,9 @@ jobs:
 
       - name: Install
         run: npm ci
+
+      - name: Production build
+        run: npm run build
 
       - name: Offline unit tests
         # Live API cases skip without MOE_MODEL; offline gates must pass.

@@ -27,9 +27,18 @@ export function setApiKey(key: string): void {
   memoryApiKey = key || '';
 }
 
+export function createRequestId(): string {
+  return typeof crypto !== 'undefined' && 'randomUUID' in crypto
+    ? crypto.randomUUID()
+    : `jxai-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export function apiFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
   const key = getApiKey();
   const headers = new Headers(init.headers || {});
+  if (!headers.has('X-Request-ID')) {
+    headers.set('X-Request-ID', createRequestId());
+  }
   if (key && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${key}`);
   }

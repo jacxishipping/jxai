@@ -3695,8 +3695,16 @@ void MoETransformerEngine::generate_stream(
     StreamCallback on_token,
     bool continue_assistant,
     bool enable_speculative,
-    uint32_t draft_count
+    uint32_t draft_count,
+    GenerationControl control,
+    GenerationStats* stats
 ) {
+    const bool capture_generated_token_ids = stats != nullptr;
+    GenerationStats local_stats;
+    if (!stats) stats = &local_stats;
+    *stats = {};
+    if (control && !control("prefill", 0, 0)) return;
+    const double prefill_start = now_ms();
     // Workstream C: reject invalid inputs up front — a bad slot used to
     // allocate an unbounded KV cache, a NaN temperature used to produce
     // NaN logits, and a huge max_new_tokens ran until EOS (or forever).
@@ -3786,10 +3794,16 @@ void MoETransformerEngine::generate_stream(
             }
         }
 
+        stats->prompt_tokens = static_cast<uint32_t>(prompt_tokens.size());
+        stats->reused_tokens = static_cast<uint32_t>(lcp);
         // Prefill remaining prompt tokens through real forward pass (only compute LM head logits on final prompt token)
         for (size_t i = lcp; i < prompt_tokens.size(); ++i) {
+            if (control && !control("prefill", static_cast<uint32_t>(i), stats->prompt_tokens)) return;
             const bool is_last = (i + 1 == prompt_tokens.size());
             logits = forward_token(prompt_tokens[i], slot_id, &last_prof, is_last);
+            stats->prefill_matmul_ms += last_prof.matmul_ms;
+            stats->prefill_attention_ms += last_prof.attention_ms;
+            stats->prefill_head_ms += last_prof.lm_head_ms;
         }
     } else {
         // Continue assistant: use last known token in history for forward step
@@ -3810,10 +3824,20 @@ void MoETransformerEngine::generate_stream(
         return;
     }
 
+    stats->prefill_ms = now_ms() - prefill_start;
+    const double decode_start = now_ms();
+    auto decode_forward = [&](uint32_t id) {
+        auto result = forward_token(id, slot_id, &last_prof);
+        stats->decode_matmul_ms += last_prof.matmul_ms;
+        stats->decode_attention_ms += last_prof.attention_ms;
+        stats->decode_head_ms += last_prof.lm_head_ms;
+        return result;
+    };
     StreamingUTF8Decoder utf8_dec(tokenizer_);
     bool in_thinking = false;
 
     for (uint32_t step = 0; step < max_new_tokens; ++step) {
+        if (control && !control("decode", step, max_new_tokens)) { cancelled = true; break; }
         if (enable_context_compaction) {
             std::lock_guard<std::mutex> lk(engine_mtx_);
             auto& slot = get_or_create_slot(slot_id);
@@ -3843,15 +3867,17 @@ void MoETransformerEngine::generate_stream(
         if (is_stop_token(next_id)) {
             break;
         }
+        ++stats->generated_tokens;
+        if (capture_generated_token_ids) stats->generated_token_ids.push_back(next_id);
 
         if (next_id == tokenizer_.think_start_id()) {
             in_thinking = true;
-            logits = forward_token(next_id, slot_id, &last_prof);
+            logits = decode_forward(next_id);
             continue;
         }
         if (next_id == tokenizer_.think_end_id()) {
             in_thinking = false;
-            logits = forward_token(next_id, slot_id, &last_prof);
+            logits = decode_forward(next_id);
             continue;
         }
 
@@ -3882,7 +3908,7 @@ void MoETransformerEngine::generate_stream(
 
         // Multi-Token Prediction (MTP) Speculative Prompt-Lookup N-Gram Verification
         if (enable_speculative && draft_count > 0 && (step + 1 < max_new_tokens)) {
-            logits = forward_token(next_id, slot_id, &last_prof);
+            logits = decode_forward(next_id);
 
             std::vector<uint32_t> cur_hist;
             {
@@ -3905,6 +3931,7 @@ void MoETransformerEngine::generate_stream(
 
             if (!drafts.empty()) {
                 for (size_t d = 0; d < drafts.size() && (step + 1 < max_new_tokens); ++d) {
+                    if (control && !control("decode", step, max_new_tokens)) { cancelled = true; step = max_new_tokens; break; }
                     uint32_t target_tok = sample_next_token(logits, cur_hist, sampler_cfg);
                     if (target_tok != drafts[d]) {
                         // Draft rejected: stop speculative run cleanly without corrupting KV cache
@@ -3922,16 +3949,19 @@ void MoETransformerEngine::generate_stream(
                             break;
                         }
                     }
+                    ++stats->generated_tokens;
+                    if (capture_generated_token_ids) stats->generated_token_ids.push_back(target_tok);
                     step++;
-                    logits = forward_token(target_tok, slot_id, &last_prof);
+                    logits = decode_forward(target_tok);
                     cur_hist.push_back(target_tok);
                 }
             }
         } else if (step + 1 < max_new_tokens) {
-            logits = forward_token(next_id, slot_id, &last_prof);
+            logits = decode_forward(next_id);
         }
     }
 
+    stats->decode_ms = now_ms() - decode_start;
     std::string tail = utf8_dec.flush();
     // After a cancellation the caller asked for no more tokens — do not
     // flush the decoder tail into the callback (the old code did).

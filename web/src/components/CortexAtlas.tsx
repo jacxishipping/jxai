@@ -193,11 +193,11 @@ export const CortexAtlas: React.FC<CortexAtlasProps> = ({ t }) => {
   }, [experts, yaw, pitch, zoom, selectedExpert, isLiveRouting]);
 
   return (
-    <div className="flex h-full w-full bg-[#080b13] overflow-hidden flex-col lg:flex-row">
+    <div className="jxai-data-workspace flex h-full w-full bg-[#080b13] overflow-y-auto lg:overflow-hidden flex-col lg:flex-row">
       {/* 3D Interactive Canvas */}
-      <div className="flex-1 h-full relative flex flex-col min-h-[50vh]">
+      <div className="flex-1 h-[55vh] lg:h-full relative flex flex-col min-h-[50vh] lg:min-h-0 shrink-0 lg:shrink">
         {/* Header Bar */}
-        <div className="h-14 px-6 border-b border-slate-800/80 flex items-center justify-between bg-slate-900/40 backdrop-blur-md z-10">
+        <div className="min-h-14 h-auto px-3 sm:px-6 py-2 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-2 bg-slate-900/40 backdrop-blur-md z-10">
           <div className="flex items-center space-x-3">
             <Activity className="w-5 h-5 text-cyan-400" />
             <div>
@@ -208,11 +208,13 @@ export const CortexAtlas: React.FC<CortexAtlasProps> = ({ t }) => {
             </div>
           </div>
 
-          <div className="flex items-center space-x-4">
+          <div className="flex flex-wrap items-center justify-end gap-1.5 sm:gap-3">
             {/* Live Routing Mode Toggle */}
             <button
               onClick={() => setIsLiveRouting(prev => !prev)}
               aria-pressed={isLiveRouting}
+              aria-label="Toggle live routing mode"
+              title="Toggle live routing mode"
               className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border text-xs font-mono transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${
                 isLiveRouting
                   ? 'bg-cyan-950/60 border-cyan-500 text-cyan-300'
@@ -220,7 +222,7 @@ export const CortexAtlas: React.FC<CortexAtlasProps> = ({ t }) => {
               }`}
             >
               <Zap className="w-3.5 h-3.5 text-cyan-400" />
-              <span>Live Routing Mode</span>
+              <span className="hidden sm:inline">Live Routing Mode</span>
             </button>
 
             {/* Camera Controls */}
@@ -286,7 +288,7 @@ export const CortexAtlas: React.FC<CortexAtlasProps> = ({ t }) => {
       </div>
 
       {/* Expert Inspection Sidebar */}
-      <div className="w-full lg:w-80 h-full border-l border-slate-800/80 bg-slate-900/40 p-6 flex flex-col space-y-4 overflow-y-auto shrink-0">
+      <div className="w-full lg:w-80 h-auto lg:h-full border-l border-slate-800/80 bg-slate-900/40 p-4 sm:p-6 flex flex-col space-y-4 overflow-y-auto shrink-0">
         <h3 className="text-xs font-bold text-slate-300 uppercase tracking-wider font-mono">
           MoE Expert Matrix ({experts.length} Nodes)
         </h3>
@@ -309,7 +311,7 @@ export const CortexAtlas: React.FC<CortexAtlasProps> = ({ t }) => {
         )}
 
         {/* Expert List Grid */}
-        <div className="grid grid-cols-4 gap-2">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
           {experts.map(exp => (
             <button
               key={`e-${exp.layer}-${exp.expert}`}

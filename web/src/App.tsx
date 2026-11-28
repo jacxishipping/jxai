@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   MessageSquare,
   Activity,
@@ -9,7 +9,11 @@ import {
   Search,
   Plus,
   Sun,
-  Moon
+  Moon,
+  Gauge,
+  Command,
+  X,
+  ChevronRight
 } from 'lucide-react';
 import { ChatWorkspace } from './components/ChatWorkspace';
 import { CortexAtlas } from './components/CortexAtlas';
@@ -27,8 +31,19 @@ import {
 import { translations } from './utils/i18n';
 import { apiFetch } from './utils/api';
 import { allocateSessionCacheSlot } from './utils/chatSlots.js';
-import { loadChatState, MESSAGES_STORAGE_KEY, SESSIONS_STORAGE_KEY } from './utils/chatPersistence.js';
-import { getBrowserStorage, writeStoredJson } from './utils/safeStorage.js';
+import { loadChatState, MESSAGES_STORAGE_KEY, SESSIONS_STORAGE_KEY, parseChatExport } from './utils/chatPersistence.js';
+import { getBrowserStorage, readStoredJson, writeStoredJson } from './utils/safeStorage.js';
+
+type AppTab = 'chat' | 'atlas' | 'profiler' | 'systemone' | 'images';
+
+interface PaletteResult {
+  id: string;
+  title: string;
+  detail: string;
+  tab?: AppTab;
+  slotId?: number;
+  run?: () => void;
+}
 
 const DEFAULT_SAMPLER: SamplerSettings = {
   temperature: 0.7,
@@ -41,11 +56,15 @@ const DEFAULT_SAMPLER: SamplerSettings = {
 };
 
 export const App: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<'chat' | 'atlas' | 'profiler' | 'systemone' | 'images'>('chat');
+  const [activeTab, setActiveTab] = useState<AppTab>('chat');
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
-  const [theme, setTheme] = useState<'dark' | 'light'>('dark');
+  const [paletteIndex, setPaletteIndex] = useState(0);
+  const paletteInputRef = useRef<HTMLInputElement>(null);
+  const [theme, setTheme] = useState<'dark' | 'light'>(() =>
+    readStoredJson(getBrowserStorage(), 'jxai_theme', 'light', value => value === 'light' || value === 'dark')
+  );
   const [language, setLanguage] = useState<SupportedLanguage>('en');
   const [systemPrompt, setSystemPrompt] = useState(
     'You are an expert AI assistant specializing in high-performance computing and local MoE streaming architectures.'
@@ -73,6 +92,10 @@ export const App: React.FC = () => {
       : { ok: false };
     setStorageWarning(!sessionsResult.ok || !messagesResult.ok);
   }, [sessions, messagesBySlot]);
+
+  useEffect(() => {
+    writeStoredJson(getBrowserStorage(), 'jxai_theme', theme, 32);
+  }, [theme]);
 
   const ensureSessionCacheSlot = async (
     sessionId: number,
@@ -125,6 +148,21 @@ export const App: React.FC = () => {
     setActiveTab('chat');
   };
 
+  const handleImportChat = async (value: unknown) => {
+    const imported = parseChatExport(value);
+    if (!imported) {
+      setCacheWarning('That file is not a valid JXAI conversation export (maximum 1,000 messages and 5 MB).');
+      return;
+    }
+    const nextSlot = sessions.reduce((max, session) => Math.max(max, session.slotId), -1) + 1;
+    const created = { slotId: nextSlot, title: imported.title, updatedAt: Date.now(), cacheNeedsReset: true };
+    const nextSessions = [created, ...sessions];
+    setSessions(nextSessions);
+    setMessagesBySlot(previous => ({ ...previous, [nextSlot]: imported.messages }));
+    setActiveTab('chat');
+    await selectSession(nextSlot, nextSessions);
+  };
+
   const t = translations[language] || translations.en;
 
   const fetchHealth = async () => {
@@ -165,15 +203,21 @@ export const App: React.FC = () => {
   // Global Keyboard Shortcuts
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      // Ctrl/Cmd + K: Open conversation search dialog
+      // Ctrl/Cmd + K opens the searchable command palette.
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
+        setSearchQuery('');
+        setPaletteIndex(0);
         setIsSearchOpen(prev => !prev);
       }
       // Ctrl/Cmd + N: Create new chat (advances slot)
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
         e.preventDefault();
-        handleNewChat();
+        void handleNewChat();
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key === ',') {
+        e.preventDefault();
+        setIsSettingsOpen(true);
       }
       // Ctrl/Cmd + Shift + L: Toggle Light / Dark theme
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'l') {
@@ -188,170 +232,136 @@ export const App: React.FC = () => {
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, []);
+  }, [handleNewChat]);
 
   const qLower = searchQuery.toLowerCase().trim();
   const matchedMessages = qLower
     ? sessions.flatMap(sess => {
         const msgs = messagesBySlot[sess.slotId] || [];
         const sessionMatches = sess.title.toLowerCase().includes(qLower);
-        const matchingMsgs = msgs.filter(
-          m => m.id !== 'welcome' && m.content.toLowerCase().includes(qLower)
-        );
+        const matchingMsgs = msgs.filter(m => m.id !== 'welcome' &&
+          (m.content.toLowerCase().includes(qLower) || (m.reasoning_content || '').toLowerCase().includes(qLower)));
         if (matchingMsgs.length > 0) {
           return matchingMsgs.slice(0, 3).map(m => ({
             id: `msg-${sess.slotId}-${m.id}`,
             title: `${sess.title}: ${m.content.slice(0, 72).replace(/\n/g, ' ')}...`,
+            detail: 'Conversation',
             tab: 'chat' as const,
             slotId: sess.slotId
           }));
         }
         if (sessionMatches) {
-          return [{ id: `sess-${sess.slotId}`, title: sess.title, tab: 'chat' as const, slotId: sess.slotId }];
+          return [{ id: `sess-${sess.slotId}`, title: sess.title, detail: 'Conversation', tab: 'chat' as const, slotId: sess.slotId }];
         }
         return [];
       })
     : [];
 
-  const workspaceResults = [
-    { id: 'w1', title: 'Chat Workspace', tab: 'chat' as const, slotId: undefined as number | undefined },
-    { id: 'w2', title: 'Interactive 3D Cortex Atlas', tab: 'atlas' as const, slotId: undefined as number | undefined },
-    { id: 'w3', title: 'Latency Profiler & Overlapped I/O', tab: 'profiler' as const, slotId: undefined as number | undefined },
-    { id: 'w4', title: 'System One Decision Engine', tab: 'systemone' as const, slotId: undefined as number | undefined },
-    { id: 'w5', title: 'Neural Latent Image Synthesis', tab: 'images' as const, slotId: undefined as number | undefined }
-  ].filter(item => !qLower || item.title.toLowerCase().includes(qLower));
+  const workspaceItems = [
+    { id: 'chat', title: t.chatTitle, short: 'Chat', icon: MessageSquare },
+    { id: 'atlas', title: t.atlasTitle, short: 'Atlas', icon: Activity },
+    { id: 'profiler', title: t.profilerTitle, short: 'Profiler', icon: Gauge },
+    { id: 'systemone', title: t.systemOneTitle, short: 'Decide', icon: Target },
+    { id: 'images', title: t.imageTitle, short: 'Images', icon: ImageIcon }
+  ] as const;
+  const workspaceResults: PaletteResult[] = workspaceItems
+    .filter(item => !qLower || item.title.toLowerCase().includes(qLower) || item.short.toLowerCase().includes(qLower))
+    .map(item => ({ id: `workspace-${item.id}`, title: item.title, detail: 'Workspace', tab: item.id }));
+  const commandResults: PaletteResult[] = [
+    { id: 'new-chat', title: 'New conversation', detail: 'Create a chat · Ctrl+N', run: () => { void handleNewChat(); } },
+    { id: 'settings', title: 'Open settings', detail: 'Engine, sampler and appearance · Ctrl+,', run: () => setIsSettingsOpen(true) },
+    { id: 'theme', title: `Switch to ${theme === 'dark' ? 'light' : 'dark'} appearance`, detail: 'Toggle appearance · Ctrl+Shift+L', run: () => setTheme(theme === 'dark' ? 'light' : 'dark') }
+  ].filter(item => !qLower || `${item.title} ${item.detail}`.toLowerCase().includes(qLower));
+  const searchResults: PaletteResult[] = [...matchedMessages, ...workspaceResults, ...commandResults];
 
-  const searchResults = [...matchedMessages, ...workspaceResults];
+  useEffect(() => {
+    if (paletteIndex >= searchResults.length) setPaletteIndex(Math.max(0, searchResults.length - 1));
+  }, [paletteIndex, searchResults.length]);
+
+  useEffect(() => {
+    if (isSearchOpen) {
+      setPaletteIndex(0);
+      requestAnimationFrame(() => paletteInputRef.current?.focus());
+    }
+  }, [isSearchOpen]);
 
   return (
     <div
-      className={`flex h-screen w-screen select-none overflow-hidden ${
-        theme === 'dark' ? 'bg-[#070a12] text-slate-100' : 'theme-light bg-slate-100 text-slate-900'
-      }`}
+      className={`jxai-app theme-${theme} ${theme === 'dark' ? 'jxai-dark' : 'jxai-light'}`}
     >
       {(storageWarning || cacheWarning) && (
-        <div role="status" className="fixed top-3 left-1/2 -translate-x-1/2 z-[100] max-w-[min(90vw,48rem)] rounded-lg border border-amber-500/40 bg-slate-950 px-4 py-2 text-xs text-amber-200 shadow-xl">
+        <div role="status" className="jxai-status-banner">
           {cacheWarning || 'Chat history storage is unavailable, invalid, or full. Export important conversations before closing this page.'}
         </div>
       )}
-      {/* Primary Left Navigation Rail */}
-      <div
-        className={`w-16 h-full flex flex-col items-center justify-between py-5 border-r z-20 ${
-          theme === 'dark'
-            ? 'border-slate-800/80 bg-slate-950/60'
-            : 'border-slate-300 bg-white shadow-sm'
-        }`}
-      >
-        <div className="flex flex-col items-center space-y-6">
-          {/* Logo */}
-          <div className="w-10 h-10 rounded-2xl bg-gradient-to-tr from-blue-600 to-indigo-500 flex items-center justify-center shadow-lg shadow-blue-500/20">
-            <Cpu className="w-5 h-5 text-white" />
-          </div>
-
-          {/* New Chat Button */}
-          <button
-            onClick={handleNewChat}
-            className="w-10 h-10 rounded-xl bg-blue-600/20 hover:bg-blue-600/30 text-blue-400 flex items-center justify-center transition-all border border-blue-500/30"
-            title={`${t.newChat} (Ctrl+N)`}
-          >
-            <Plus className="w-5 h-5" />
-          </button>
-
-          {/* Quick Search */}
-          <button
-            onClick={() => setIsSearchOpen(true)}
-            className="w-10 h-10 rounded-xl bg-slate-800/40 hover:bg-slate-800 text-slate-400 hover:text-slate-200 flex items-center justify-center transition-all"
-            title={`${t.searchDialogTitle} (Ctrl+K)`}
-          >
-            <Search className="w-4 h-4" />
-          </button>
-
-          {/* Workspaces */}
-          <div className="flex flex-col items-center space-y-2">
-            <button
-              onClick={() => setActiveTab('chat')}
-              className={`w-10 h-10 rounded-xl flex items-center justify-center transition-all duration-200 ${
-                activeTab === 'chat'
-                  ? 'bg-blue-600 text-white shadow-lg shadow-blue-600/30'
-                  : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
-              }`}
-              title={t.chatTitle}
-            >
-              <MessageSquare className="w-5 h-5" />
-            </button>
-
-            <button
-              onClick={() => setActiveTab('atlas')}
-              className={`w-10 h-10 rounded-xl flex items-center justify-center transition-all duration-200 ${
-                activeTab === 'atlas'
-                  ? 'bg-cyan-600 text-white shadow-lg shadow-cyan-600/30'
-                  : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
-              }`}
-              title={t.atlasTitle}
-            >
-              <Activity className="w-5 h-5" />
-            </button>
-
-            <button
-              onClick={() => setActiveTab('profiler')}
-              className={`w-10 h-10 rounded-xl flex items-center justify-center transition-all duration-200 ${
-                activeTab === 'profiler'
-                  ? 'bg-emerald-600 text-white shadow-lg shadow-emerald-600/30'
-                  : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
-              }`}
-              title={t.profilerTitle}
-            >
-              <Cpu className="w-5 h-5" />
-            </button>
-
-            <button
-              onClick={() => setActiveTab('systemone')}
-              className={`w-10 h-10 rounded-xl flex items-center justify-center transition-all duration-200 ${
-                activeTab === 'systemone'
-                  ? 'bg-purple-600 text-white shadow-lg shadow-purple-600/30'
-                  : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
-              }`}
-              title={t.systemOneTitle}
-            >
-              <Target className="w-5 h-5" />
-            </button>
-
-            <button
-              onClick={() => setActiveTab('images')}
-              className={`w-10 h-10 rounded-xl flex items-center justify-center transition-all duration-200 ${
-                activeTab === 'images'
-                  ? 'bg-pink-600 text-white shadow-lg shadow-pink-600/30'
-                  : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
-              }`}
-              title={t.imageTitle}
-            >
-              <ImageIcon className="w-5 h-5" />
-            </button>
-          </div>
+      <aside className="jxai-sidebar">
+        <div className="jxai-sidebar-brand">
+          <span className="jxai-brand-mark"><Cpu size={19} aria-hidden="true" /></span>
+          <span className="jxai-brand-copy"><strong>JXAI</strong><small>LOCAL INFERENCE</small></span>
         </div>
 
-        {/* Bottom Actions: Theme Toggle & Settings */}
-        <div className="flex flex-col items-center space-y-3">
-          <button
-            onClick={() => setTheme(prev => (prev === 'dark' ? 'light' : 'dark'))}
-            className="w-10 h-10 rounded-xl text-slate-400 hover:bg-slate-800 hover:text-slate-200 flex items-center justify-center transition-colors"
-            title={`${t.toggleTheme} (Ctrl+Shift+L)`}
-          >
-            {theme === 'dark' ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4 text-indigo-500" />}
-          </button>
+        <button className="jxai-new-chat" onClick={() => void handleNewChat()}>
+          <Plus size={16} aria-hidden="true" /><span>{t.newChat}</span><kbd>Ctrl N</kbd>
+        </button>
+        <button
+          className="jxai-search-trigger"
+          onClick={() => { setSearchQuery(''); setPaletteIndex(0); setIsSearchOpen(true); }}
+          aria-label={`${t.searchDialogTitle}, Ctrl K`}
+        >
+          <Search size={16} aria-hidden="true" /><span>Search anything</span><kbd>Ctrl K</kbd>
+        </button>
 
-          <button
-            onClick={() => setIsSettingsOpen(true)}
-            className="w-10 h-10 rounded-xl text-slate-400 hover:bg-slate-800 hover:text-slate-200 flex items-center justify-center transition-colors"
-            title={t.settingsTitle}
-          >
-            <Settings className="w-5 h-5" />
-          </button>
+        <div className="jxai-sidebar-section-label">WORKSPACES</div>
+        <nav className="jxai-workspace-nav" aria-label="Workspaces">
+          {workspaceItems.map(({ id, title, short, icon: Icon }) => (
+            <button
+              key={id}
+              type="button"
+              className={`jxai-nav-item ${activeTab === id ? 'is-active' : ''}`}
+              onClick={() => setActiveTab(id)}
+              aria-current={activeTab === id ? 'page' : undefined}
+              title={title}
+            >
+              <Icon size={17} strokeWidth={1.8} aria-hidden="true" />
+              <span>{title}</span>
+              <span className="jxai-nav-short">{short}</span>
+              {activeTab === id && <ChevronRight className="jxai-nav-current" size={14} aria-hidden="true" />}
+            </button>
+          ))}
+        </nav>
+
+        <div className="jxai-sidebar-footer">
+          <div className="jxai-engine-status">
+            <span className={`jxai-status-dot ${health?.status === 'ok' ? 'is-online' : ''}`} />
+            <span>{health?.status === 'ok' ? 'Engine online' : 'Engine offline'}</span>
+          </div>
+          {health?.model_name && <div className="jxai-model-caption" title={health.model_name}>{health.model_name}</div>}
+          <div className="jxai-sidebar-actions">
+            <button className="jxai-icon-button" onClick={() => setTheme(prev => prev === 'dark' ? 'light' : 'dark')} title={`${t.toggleTheme} (Ctrl+Shift+L)`} aria-label={t.toggleTheme}>
+              {theme === 'dark' ? <Sun size={17} /> : <Moon size={17} />}
+            </button>
+            <button className="jxai-icon-button" onClick={() => setIsSettingsOpen(true)} title={`${t.settingsTitle} (Ctrl+,)`} aria-label={t.settingsTitle}>
+              <Settings size={17} />
+            </button>
+            <span className="jxai-local-badge">LOCAL</span>
+          </div>
         </div>
-      </div>
+      </aside>
+
+      <header className="jxai-mobile-header">
+        <div className="jxai-mobile-title">
+          <span className="jxai-brand-mark"><Cpu size={17} aria-hidden="true" /></span>
+          <span><strong>{workspaceItems.find(item => item.id === activeTab)?.short}</strong><small>{health?.status === 'ok' ? 'Engine online' : 'Engine offline'}</small></span>
+        </div>
+        <div className="jxai-mobile-actions">
+          <button className="jxai-icon-button" onClick={() => { setSearchQuery(''); setPaletteIndex(0); setIsSearchOpen(true); }} aria-label="Search and commands"><Search size={18} /></button>
+          <button className="jxai-icon-button" onClick={() => setTheme(prev => prev === 'dark' ? 'light' : 'dark')} aria-label={t.toggleTheme}>{theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}</button>
+          <button className="jxai-icon-button" onClick={() => setIsSettingsOpen(true)} aria-label={t.settingsTitle}><Settings size={18} /></button>
+        </div>
+      </header>
 
       {/* Main Content Area */}
-      <div className="flex-1 h-full overflow-hidden relative">
+      <main className="jxai-app-main">
         {activeTab === 'chat' && (
           <ChatWorkspace
             health={health}
@@ -359,6 +369,7 @@ export const App: React.FC = () => {
             currentSlot={currentSlot}
             onSelectSlot={selectSession}
             onNewChat={handleNewChat}
+            onImportChat={handleImportChat}
             sessions={sessions}
             setSessions={setSessions}
             ensureSessionCacheSlot={ensureSessionCacheSlot}
@@ -373,7 +384,23 @@ export const App: React.FC = () => {
         {activeTab === 'profiler' && <ProfilerDashboard health={health} t={t} />}
         {activeTab === 'systemone' && <SystemOneWorkspace t={t} />}
         {activeTab === 'images' && <ImageWorkspace t={t} />}
-      </div>
+      </main>
+
+      <nav className="jxai-mobile-nav" aria-label="Primary navigation">
+        {workspaceItems.map(({ id, short, icon: Icon }) => (
+          <button
+            key={id}
+            type="button"
+            className={`jxai-mobile-nav-item ${activeTab === id ? 'is-active' : ''}`}
+            onClick={() => setActiveTab(id)}
+            aria-current={activeTab === id ? 'page' : undefined}
+            aria-label={workspaceItems.find(item => item.id === id)?.title}
+          >
+            <Icon size={19} strokeWidth={1.8} aria-hidden="true" />
+            <span>{short}</span>
+          </button>
+        ))}
+      </nav>
 
       {/* Settings Modal */}
       <SettingsModal
@@ -389,47 +416,68 @@ export const App: React.FC = () => {
         onSaveSamplerSettings={setSamplerSettings}
       />
 
-      {/* Ctrl+K Conversation Search Dialog */}
+      {/* Search and command palette */}
       {isSearchOpen && (
-        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-start justify-center pt-24 p-6">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-lg p-5 shadow-2xl space-y-4">
-            <div className="flex items-center space-x-3 border-b border-slate-800 pb-3">
-              <Search className="w-5 h-5 text-blue-400" />
+        <div className="jxai-palette-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) setIsSearchOpen(false); }}>
+          <div className="jxai-palette" role="dialog" aria-modal="true" aria-label="Search and commands">
+            <div className="jxai-palette-search">
+              <Search size={19} aria-hidden="true" />
               <input
+                ref={paletteInputRef}
                 type="text"
-                autoFocus
                 value={searchQuery}
                 onChange={e => setSearchQuery(e.target.value)}
-                placeholder={t.searchPlaceholder}
-                className="w-full bg-transparent text-sm text-slate-100 placeholder-slate-500 focus:outline-none font-sans"
+                onKeyDown={event => {
+                  if (event.key === 'ArrowDown') {
+                    event.preventDefault();
+                    setPaletteIndex(index => Math.min(index + 1, searchResults.length - 1));
+                  } else if (event.key === 'ArrowUp') {
+                    event.preventDefault();
+                    setPaletteIndex(index => Math.max(index - 1, 0));
+                  } else if (event.key === 'Enter' && searchResults[paletteIndex]) {
+                    event.preventDefault();
+                    const item = searchResults[paletteIndex];
+                    if (item.run) item.run();
+                    else {
+                      if (item.slotId !== undefined) void selectSession(item.slotId);
+                      if (item.tab) setActiveTab(item.tab);
+                    }
+                    setIsSearchOpen(false);
+                  }
+                }}
+                placeholder="Search conversations or run a command"
+                aria-label="Search conversations, workspaces, and commands"
               />
-              <span className="text-xs font-mono text-slate-500 px-1.5 py-0.5 rounded border border-slate-800">
-                Esc
-              </span>
+              <button className="jxai-icon-button" onClick={() => setIsSearchOpen(false)} aria-label="Close search"><X size={17} /></button>
             </div>
 
-            <div className="space-y-1.5 max-h-64 overflow-y-auto">
+            <div className="jxai-palette-list">
               {searchResults.length > 0 ? (
-                searchResults.map(item => (
+                searchResults.map((item, index) => (
                   <button
                     key={item.id}
+                    id={`palette-result-${index}`}
+                    type="button"
+                    onMouseEnter={() => setPaletteIndex(index)}
                     onClick={() => {
                       if (item.slotId !== undefined) void selectSession(item.slotId);
-                      setActiveTab(item.tab);
+                      if (item.run) item.run();
+                      else if (item.tab) setActiveTab(item.tab);
                       setIsSearchOpen(false);
                     }}
-                    className="w-full px-3.5 py-2.5 rounded-xl text-left text-xs font-mono text-slate-300 hover:bg-slate-800 hover:text-white transition-colors flex items-center justify-between"
+                    className={`jxai-palette-result ${paletteIndex === index ? 'is-selected' : ''}`}
+                    aria-selected={paletteIndex === index}
                   >
-                    <span className="truncate pr-3">{item.title}</span>
-                    <span className="text-[10px] uppercase text-slate-500 shrink-0">{item.tab}</span>
+                    <span className="jxai-palette-result-icon">{item.tab ? <ChevronRight size={16} /> : <Command size={16} />}</span>
+                    <span className="jxai-palette-result-copy"><strong>{item.title}</strong><small>{item.detail}</small></span>
+                    {item.tab && <span className="jxai-palette-result-context">Workspace</span>}
                   </button>
                 ))
               ) : (
-                <div className="text-center py-6 text-xs text-slate-500 font-mono">
-                  No matching sessions or commands found.
-                </div>
+                <p className="jxai-palette-empty">No matching conversations or commands.</p>
               )}
             </div>
+            <footer className="jxai-palette-hints"><span><kbd>↑</kbd><kbd>↓</kbd> Navigate</span><span><kbd>Enter</kbd> Open</span><span><kbd>Esc</kbd> Close</span></footer>
           </div>
         </div>
       )}

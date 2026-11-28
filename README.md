@@ -244,6 +244,10 @@ quantization types, tokenizer/template behaviour, and the real model each
 row was verified against. Quick summary of what has actually been run
 end-to-end (greedy, temperature 0):
 
+The curated compatibility and memory-planning list is in
+[`docs/MODEL_CATALOG.md`](docs/MODEL_CATALOG.md). Use `moe_engine pull
+--list <repo>` to inspect exact file sizes before downloading.
+
 | Model | Quant | 2+2 | Capital of France |
 | :--- | :--- | :--- | :--- |
 | Qwen2.5-0.5B-Instruct | Q4_0 | "The answer to 2+2 is 4." ✅ | "The capital of France is Paris." ✅ |
@@ -269,6 +273,7 @@ All responses are JSON; errors are `{"error": "...", "message": "..."}`.
 | :--- | :--- | :--- | :--- |
 | `/health` | GET | Open | Liveness probe: status, model, hardware, tier stats |
 | `/v1/chat/completions` | POST | Key* | OpenAI-compatible; `stream: true` gives SSE with dual-channel reasoning deltas; `stream: false` returns one JSON object |
+| `/v1/requests/{id}` | GET / DELETE | Open / Key* | Inspect generation phase and progress, or request cancellation using the `X-JXAI-Request-ID` response header |
 | `/v1/completions`, `/api/chat`, `/api/generate` | POST | Key* | Compatibility aliases for chat |
 | `/v1/models` | GET | Open | Lists models; **exposes model filesystem paths** (deliberate, for model selection in the UI) |
 | `/v1/models/load` | POST | Key* | Load a model by path |
@@ -285,6 +290,11 @@ All responses are JSON; errors are `{"error": "...", "message": "..."}`.
 \* Key = required when `MOE_API_KEY` is configured on the server, as
 `Authorization: Bearer <key>` or `x-api-key: <key>`. Without a key the
 response is `401 {"error":"unauthorized"}`. `GET /health` stays open.
+Request status reports `status`, `phase`, completed/total phase steps,
+elapsed time, and whether cancellation was requested. `DELETE` returns
+`202` for a running generation; cancellation takes effect at the next
+prefill or decode boundary. Finished request records remain available for
+up to five minutes.
 
 ```bash
 # Chat (streaming)
@@ -407,6 +417,13 @@ model):
 OMP_NUM_THREADS=1 ./build/moe_engine bench --model models/real/qwen2.5-0.5b-instruct-q4_0.gguf \
   --prompt "What is 2+2?" --tokens 16
 ```
+
+For a machine-readable thread-scaling sweep, use
+`python3 scripts/benchmark_matrix.py --model <model.gguf> --threads 1,2,4`.
+It records the model SHA-256, host, model load time, peak RSS, prefill/decode
+timings, and component splits to `benchmark-results/latest.json`, then checks
+that generated token IDs agree across runs. Each run also supports
+`moe_engine bench ... --json <file>` directly.
 
 Measured on a 4-core Linux VM (AVX2), model Qwen2.5-0.5B-Instruct Q4_0:
 

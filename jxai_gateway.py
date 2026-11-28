@@ -100,7 +100,7 @@ class JXAIAPIHandler(BaseHTTPRequestHandler):
             self.send_header("Vary", "Origin")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS, DELETE")
             self.send_header("Access-Control-Allow-Headers",
-                             "Content-Type, Authorization, x-api-key, User-Agent")
+                             "Content-Type, Authorization, x-api-key, User-Agent, X-Request-ID")
 
     def _send_json(self, status, data):
         body = json.dumps(data).encode("utf-8")

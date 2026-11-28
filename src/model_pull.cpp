@@ -10,6 +10,7 @@
 #include <iomanip>
 #include <iostream>
 #include <filesystem>
+#include <limits>
 #include <sstream>
 #include <vector>
 
@@ -1625,6 +1626,38 @@ bool pull_model_from_hub(
         fs::create_directories(target_dir, ec);
         if (ec) {
             err_msg = "Cannot create output directory: " + target_dir.string();
+            return false;
+        }
+    }
+
+    // Fail before transfer when the known model payload cannot fit. Account
+    // for complete files and resumable partials so retries remain usable.
+    uint64_t required_bytes = 0;
+    for (const auto& item : items) {
+        if (item.size == 0) continue;
+        const fs::path destination = target_dir / item.filename;
+        std::error_code ec;
+        if (fs::exists(destination, ec) && !ec && fs::file_size(destination, ec) == item.size && !ec) continue;
+        fs::path partial = destination;
+        partial += ".part";
+        uint64_t existing = 0;
+        if (fs::exists(partial, ec) && !ec) existing = fs::file_size(partial, ec);
+        if (ec) existing = 0;
+        uint64_t remaining = item.size > existing ? item.size - existing : 0;
+        if (remaining > std::numeric_limits<uint64_t>::max() - required_bytes) {
+            err_msg = "Required model download size overflowed the supported range.";
+            return false;
+        }
+        required_bytes += remaining;
+    }
+    if (required_bytes > 0) {
+        std::error_code ec;
+        const auto space = fs::space(target_dir, ec);
+        if (!ec && space.available < required_bytes) {
+            err_msg = "Insufficient disk space: download needs about " +
+                std::to_string(required_bytes / (1024 * 1024)) + " MiB, but only " +
+                std::to_string(space.available / (1024 * 1024)) + " MiB is available in " +
+                target_dir.string() + ".";
             return false;
         }
     }
