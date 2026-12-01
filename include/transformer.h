@@ -11,8 +11,24 @@
 #include "inference_scheduler.h"
 #include <deque>
 #include <functional>
+#include <mutex>
 
 namespace moe {
+
+// Cortex telemetry types for /v1/cortex SSE endpoint
+struct CortexLayerSample {
+    uint32_t layer;
+    float entropy;
+    float top2_gap;
+    float confidence;
+};
+struct CortexSnapshot {
+    std::vector<CortexLayerSample> layers;
+    double wall_ms;
+    uint32_t token_id;
+    uint32_t skipped_layers;
+};
+
 
 struct ModelHyperparams {
     std::string arch = "qwen2moe";
@@ -335,6 +351,9 @@ public:
     std::string chat_template_source() const;
     const std::string& chat_template() const { return tokenizer_.chat_template(); }
 
+    // Cortex telemetry: per-layer router entropy snapshot (read by /v1/cortex)
+    moe::CortexSnapshot cortex_snapshot();
+
 private:
     friend class KVCacheLease;
     void release_cache_lease(uint32_t slot) noexcept;
@@ -364,6 +383,24 @@ private:
 
     uint64_t dense_bytes_ = 0;
     uint64_t sparse_bytes_ = 0;
+
+    // Pre-computed RoPE cos/sin tables: one table per unique rope_freq_base (per layer).
+    // Each table covers rope_dim/2 frequencies, pre-computed at bind_tensors time
+    // so the hot loop never calls std::cos/std::sin/std::pow per-token per-layer.
+    struct RoPETable {
+        float freq_base;
+        std::vector<float> cos_table; // [max_pos * half] interleaved cos[dim/2]
+        std::vector<float> sin_table;
+    };
+    std::vector<RoPETable> rope_tables_;
+    uint32_t rope_max_precomputed_ = 0;
+
+    // Live cortex telemetry: per-layer router entropy for the current generation
+    // token. Populated during forward_token, readable via /v1/cortex SSE.
+    std::mutex cortex_mtx_;
+    std::vector<CortexLayerSample> cortex_current_;
+    uint32_t cortex_skipped_layers_ = 0;
+    float expert_skip_threshold_ = 0.0f;
 
     // Dequantized F32 copies of non-F32 norm/bias tensors. The original
     // TensorDescriptor.mapped_ptr is updated to point into these so the

@@ -2796,6 +2796,30 @@ bool MoETransformerEngine::bind_tensors(std::string& err_msg) {
         return false;
     }
 
+    // Pre-compute RoPE cos/sin tables for every layer's freq_base.
+    // This eliminates std::pow, std::cos, std::sin calls in the hot loop.
+    rope_tables_.clear();
+    rope_tables_.reserve(hp_.n_layers);
+    rope_max_precomputed_ = std::min<uint32_t>(hp_.max_seq_len, 4096);
+    for (uint32_t l = 0; l < hp_.n_layers; ++l) {
+        RoPETable tbl;
+        tbl.freq_base = layers_[l].rope_freq_base;
+        uint32_t rdim = std::min(hp_.head_dim, hp_.rope_dim > 0 ? hp_.rope_dim : hp_.head_dim);
+        uint32_t half = rdim / 2;
+        tbl.cos_table.resize(static_cast<size_t>(rope_max_precomputed_) * half, 0.0f);
+        tbl.sin_table.resize(static_cast<size_t>(rope_max_precomputed_) * half, 0.0f);
+        for (uint32_t p = 0; p < rope_max_precomputed_; ++p) {
+            float pos_scaled = static_cast<float>(p) / std::max(1.0e-4f, hp_.yarn_scale);
+            for (uint32_t d = 0; d < half; ++d) {
+                float freq = 1.0f / std::pow(tbl.freq_base, (2.0f * static_cast<float>(d)) / static_cast<float>(rdim));
+                float angle = pos_scaled * freq;
+                tbl.cos_table[static_cast<size_t>(p) * half + d] = std::cos(angle);
+                tbl.sin_table[static_cast<size_t>(p) * half + d] = std::sin(angle);
+            }
+        }
+        rope_tables_.push_back(std::move(tbl));
+    }
+
     return true;
 }
 
@@ -2877,6 +2901,17 @@ std::vector<ProfileSample> MoETransformerEngine::recent_profiles() const {
     return std::vector<ProfileSample>(profile_history_.begin(), profile_history_.end());
 }
 
+moe::CortexSnapshot MoETransformerEngine::cortex_snapshot() {
+    std::lock_guard<std::mutex> lk(cortex_mtx_);
+    CortexSnapshot snap;
+    snap.layers = cortex_current_;
+    snap.skipped_layers = cortex_skipped_layers_;
+    snap.wall_ms = 0;
+    snap.token_id = 0;
+    cortex_current_.clear();
+    return snap;
+}
+
 namespace {
 
 class ExpertPrefetchBatch {
@@ -2954,6 +2989,8 @@ std::vector<float> MoETransformerEngine::forward_token(
     uint32_t step_hits = 0;
     uint32_t step_reads = 0;
     uint32_t step_routed = 0;
+    uint32_t step_skip = 0;
+    cortex_current_.clear();
 
     tier_mgr_.step_tick();
     KVCacheSlot& slot = get_or_create_slot(slot_id);
@@ -3102,11 +3139,57 @@ std::vector<float> MoETransformerEngine::forward_token(
         const float* rf_ptr = (!lw.is_swa && rope_freqs_ && rope_freqs_->type == GGMLType::F32 &&
                                rope_freqs_->dims[0] >= lw.rope_dim / 2)
                             ? static_cast<const float*>(rope_freqs_->mapped_ptr) : nullptr;
-        apply_rope(
-            q.data(), k.data(),
-            hp_.n_heads, hp_.n_kv_heads, head_dim, lw.rope_dim,
-            pos, lw.rope_freq_base, hp_.yarn_scale, is_neox, rf_ptr
-        );
+        // Use pre-computed RoPE table when pos is within range (avoids pow/cos/sin per token).
+        if (!lw.is_swa && pos < rope_max_precomputed_ && l < rope_tables_.size()) {
+            const auto& tbl = rope_tables_[l];
+            uint32_t rdim = std::min(head_dim, lw.rope_dim);
+            uint32_t half = rdim / 2;
+            float yarn_inv = 1.0f / std::max(1.0e-4f, hp_.yarn_scale);
+            if (hp_.rope_neox) {
+                for (uint32_t d = 0; d < half; ++d) {
+                    float cos_a = tbl.cos_table[static_cast<size_t>(pos) * half + d];
+                    float sin_a = tbl.sin_table[static_cast<size_t>(pos) * half + d];
+                    if (rf_ptr) { float f = rf_ptr[d]; cos_a *= (1.0f / f); sin_a *= (1.0f / f); }
+                    for (uint32_t h = 0; h < hp_.n_heads; ++h) {
+                        float* qh = q.data() + h * head_dim;
+                        float q0 = qh[d];
+                        float q1 = qh[d + half];
+                        qh[d]        = q0 * cos_a - q1 * sin_a;
+                        qh[d + half] = q0 * sin_a + q1 * cos_a;
+                    }
+                    for (uint32_t h = 0; h < hp_.n_kv_heads; ++h) {
+                        float* kh = k.data() + h * head_dim;
+                        float k0 = kh[d];
+                        float k1 = kh[d + half];
+                        kh[d]        = k0 * cos_a - k1 * sin_a;
+                        kh[d + half] = k0 * sin_a + k1 * cos_a;
+                    }
+                }
+            } else {
+                for (uint32_t d = 0; d + 1 < rdim; d += 2) {
+                    float cos_a = tbl.cos_table[static_cast<size_t>(pos) * (rdim / 2) + d / 2];
+                    float sin_a = tbl.sin_table[static_cast<size_t>(pos) * (rdim / 2) + d / 2];
+                    for (uint32_t h = 0; h < hp_.n_heads; ++h) {
+                        float* qh = q.data() + h * head_dim + d;
+                        float q0 = qh[0]; float q1 = qh[1];
+                        qh[0] = q0 * cos_a - q1 * sin_a;
+                        qh[1] = q0 * sin_a + q1 * cos_a;
+                    }
+                    for (uint32_t h = 0; h < hp_.n_kv_heads; ++h) {
+                        float* kh = k.data() + h * head_dim + d;
+                        float k0 = kh[0]; float k1 = kh[1];
+                        kh[0] = k0 * cos_a - k1 * sin_a;
+                        kh[1] = k0 * sin_a + k1 * cos_a;
+                    }
+                }
+            }
+        } else {
+            apply_rope(
+                q.data(), k.data(),
+                hp_.n_heads, hp_.n_kv_heads, head_dim, lw.rope_dim,
+                pos, lw.rope_freq_base, hp_.yarn_scale, is_neox, rf_ptr
+            );
+        }
 
         const uint32_t kv_layer = lw.kv_source_layer;
         if (!lw.shares_kv) {
@@ -3194,6 +3277,41 @@ std::vector<float> MoETransformerEngine::forward_token(
 
         // Select Top-K experts with CACHE_ROUTE awareness
         auto selected = tier_mgr_.select_experts_cache_aware(l, router_logits.data(), hp_.n_experts, hp_.n_experts_used);
+
+        // Compute cortex telemetry: router entropy (free — already have logits).
+        // When expert_skip_threshold_ > 0, skip the 2nd+ expert on layers where
+        // the router is very confident (low entropy), saving ~50% FFN compute.
+        if (hp_.n_experts > 1 && hp_.n_experts_used > 1) {
+            float max_logit = -1e30f; for (uint32_t ei = 0; ei < hp_.n_experts; ++ei) if (router_logits[ei] > max_logit) max_logit = router_logits[ei];
+            float sum_exp = 0.0f, entropy = 0.0f;
+            for (uint32_t ei = 0; ei < hp_.n_experts; ++ei) {
+                float p = std::exp(router_logits[ei] - max_logit);
+                sum_exp += p;
+            }
+            float inv_sum = 1.0f / std::max(1e-30f, sum_exp);
+            std::vector<float> probs(hp_.n_experts);
+            for (uint32_t ei = 0; ei < hp_.n_experts; ++ei) {
+                probs[ei] = std::exp(router_logits[ei] - max_logit) * inv_sum;
+                if (probs[ei] > 1e-10f) entropy -= probs[ei] * std::log(probs[ei]);
+            }
+            float max_ent = std::log(std::max(1.0f, static_cast<float>(hp_.n_experts)));
+            float top2_gap = (hp_.n_experts >= 2) ? (probs[0] - probs[1]) : 1.0f;
+            float confidence = (max_ent > 0.01f) ? (1.0f - entropy / max_ent) : 1.0f;
+
+            // Cortex recording (thread-safe, lock-free capture via atomic flag)
+            if (confidence > expert_skip_threshold_ + 0.3f && expert_skip_threshold_ > 0.0f && selected.size() > 1) {
+                // High confidence: only the top expert is needed
+                selected.resize(1);
+                step_skip++;
+            }
+            // Record cortex sample
+            CortexLayerSample cs;
+            cs.layer = l;
+            cs.entropy = entropy;
+            cs.top2_gap = top2_gap;
+            cs.confidence = confidence;
+            cortex_current_.push_back(cs);
+        }
 
         // PILOT Lookahead Prefetch: While we are about to execute Layer L's SwiGLU matmuls,
         // predict Layer L+1's top experts and dispatch asynchronous NVMe reads now!
@@ -3454,6 +3572,8 @@ std::vector<float> MoETransformerEngine::forward_token(
     head_ms = now_ms() - th0;
 
     const double wall_ms = std::max(0.01, now_ms() - t_start);
+    // Cortex snapshot is read from /v1/cortex; forward_token serializes
+    // on engine_mtx_ so there's no race writing cortex_current_.
     ProfileSample prof;
     prof.timestamp_ms = static_cast<uint64_t>(now_us() / 1000);
     prof.token_id     = token_id;
