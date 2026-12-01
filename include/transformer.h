@@ -6,6 +6,9 @@
 #include "tokenizer.h"
 #include "tier.h"
 #include "pilot_io.h"
+#include "kv_cache.h"
+#include "inference_cancellation.h"
+#include "inference_scheduler.h"
 #include <deque>
 #include <functional>
 
@@ -99,45 +102,6 @@ struct LayerDenseWeights {
     std::vector<ExpertDiskSlice> expert_slices;
 };
 
-constexpr uint32_t KV_BLOCK_TOKENS = 16;
-
-struct PagedBlockStats {
-    size_t total_blocks = 1024;
-    size_t used_blocks = 0;
-    size_t free_blocks = 1024;
-    size_t block_size_tokens = KV_BLOCK_TOKENS;
-    size_t memory_bytes = 0;
-};
-
-struct KVSlotSummary {
-    uint32_t slot_id = 0;
-    uint32_t seq_pos = 0;
-    uint32_t pages_allocated = 0;
-    uint32_t compactions = 0;
-    size_t token_count = 0;
-    size_t memory_bytes = 0;
-};
-
-struct KVCacheSlot {
-    uint32_t slot_id = 0;
-    uint32_t seq_pos = 0;
-    uint32_t compactions = 0;
-    std::vector<uint32_t> token_history;
-    std::vector<uint32_t> page_table;
-    // FP16 KV Cache: [n_layers][max_seq_len * kv_dim]
-    std::vector<std::vector<uint16_t>> k_cache;
-    std::vector<std::vector<uint16_t>> v_cache;
-
-    void init(uint32_t id, const ModelHyperparams& hp);
-    void clear();
-    // Compact KV cache by retaining sink tokens (first 4) + most recent window
-    void compact(const ModelHyperparams& hp, uint32_t keep_recent = 128);
-    void rollback(uint32_t new_seq_pos);
-    uint32_t pages_allocated() const {
-        return (seq_pos == 0) ? 0 : static_cast<uint32_t>((seq_pos + KV_BLOCK_TOKENS - 1) / KV_BLOCK_TOKENS);
-    }
-};
-
 struct SamplerConfig {
     float    temperature = 0.7f;
     uint32_t top_k = 40;
@@ -224,9 +188,17 @@ public:
 
     // Load GGUF v3 or SafeTensors model file, initialize dense mmap backbone, PILOT I/O, and LFRU tier cache
     bool load_model(const std::string& path, std::string& err_msg);
+    RuntimeLimits runtime_limits(std::stop_token cancellation = {}) const;
+    RuntimeLimits configured_runtime_limits() const;
+    void configure_runtime(const RuntimeLimits& limits, const std::function<void()>& persist = {});
+    void inherit_runtime(MoETransformerEngine& previous);
+    KVCacheLease reserve_generation(const std::string& prompt, uint32_t tokens, uint32_t slot,
+                                    bool compaction, bool continuation = false, std::stop_token cancellation = {});
+    KVCacheLease reserve_cache(uint32_t slot, uint32_t tokens, std::stop_token cancellation = {});
     void unload() {
         std::lock_guard<std::mutex> lk(engine_mtx_);
         loaded_ = false;
+        kv_slots_.clear();
         io_engine_.shutdown();
         model_file_.close();
         scratch_ = ForwardScratch{};
@@ -239,6 +211,10 @@ public:
     LFRUTierManager& tier_manager() { return tier_mgr_; }
     const LFRUTierManager& tier_manager() const { return tier_mgr_; }
     const PilotIOEngine& io_engine() const { return io_engine_; }
+    InferenceScheduler::Snapshot scheduler_stats() const { return inference_scheduler_->snapshot(); }
+#ifdef MOE_INFERENCE_TESTING
+    void configure_inference_io_for_tests(std::shared_ptr<PilotIOTestHooks> hooks, bool stream_experts, bool invalid_ranges = false);
+#endif
     const ModelFile& model_file() const { return model_file_; }
 
     // Math primitives exposed for unit testing & verification
@@ -259,11 +235,12 @@ public:
         uint32_t slot_id,
         ProfileSample* out_profile = nullptr,
         bool compute_logits = true,
-        std::vector<float>* out_hidden = nullptr
+        std::vector<float>* out_hidden = nullptr,
+        std::stop_token cancellation = {}
     );
 
     // Compute L2-normalized mean-pooled hidden-state embedding for `text`
-    std::vector<float> compute_embeddings(const std::string& text);
+    std::vector<float> compute_embeddings(const std::string& text, std::stop_token cancellation = {});
 
     // Sample next token ID from logits using temperature, top-K, top-P, repetition penalty
     uint32_t sample_next_token(
@@ -284,6 +261,7 @@ public:
         uint32_t prompt_tokens = 0;
         uint32_t reused_tokens = 0;
         uint32_t generated_tokens = 0;
+        uint32_t stop_tokens = 0;
         std::vector<uint32_t> generated_token_ids;
         double prefill_ms = 0;
         double decode_ms = 0;
@@ -304,7 +282,8 @@ public:
         bool enable_speculative = false,
         uint32_t draft_count = 2,
         GenerationControl control = nullptr,
-        GenerationStats* stats = nullptr
+        GenerationStats* stats = nullptr,
+        std::stop_token cancellation = {}
     );
 
     // Multi-Token Prediction (MTP) speculative batch verification helper
@@ -312,7 +291,8 @@ public:
         uint32_t slot_id,
         const std::vector<uint32_t>& draft_tokens,
         const SamplerConfig& sampler_cfg,
-        ProfileSample* out_profile = nullptr
+        ProfileSample* out_profile = nullptr,
+        std::stop_token cancellation = {}
     );
 
     // SystemOne zero-token-generation categorical decision engine
@@ -320,11 +300,12 @@ public:
         const std::string& document,
         const std::string& query,
         const std::vector<std::string>& options,
-        ProfileSample* out_profile = nullptr
+        ProfileSample* out_profile = nullptr,
+        std::stop_token cancellation = {}
     );
 
     KVCacheSlot& get_or_create_slot(uint32_t slot_id);
-    void reset_slot(uint32_t slot_id);
+    void reset_slot(uint32_t slot_id, std::stop_token cancellation = {});
     bool clear_slot(uint32_t slot_id);
     size_t active_slot_count() const;
     std::vector<KVSlotSummary> list_slots() const;
@@ -345,6 +326,13 @@ public:
     const std::string& chat_template() const { return tokenizer_.chat_template(); }
 
 private:
+    friend class KVCacheLease;
+    void release_cache_lease(uint32_t slot) noexcept;
+    uint32_t context_limit_locked() const;
+    std::vector<uint32_t> encode_generation_prompt(const std::string& prompt) const;
+    RuntimeLimits runtime_limits_;
+    std::shared_ptr<InferenceScheduler> inference_scheduler_ = std::make_shared<InferenceScheduler>();
+    std::shared_ptr<KVPageBudget> kv_budget_ = std::make_shared<KVPageBudget>(2048, 1024ull << 20);
     bool bind_tensors(std::string& err_msg);
 
     bool loaded_ = false;
@@ -403,6 +391,10 @@ private:
     };
     ForwardScratch scratch_;
 
+    friend class NeuralLatentSynthesizer;
+    std::mutex embedding_mutex_;
+    std::mutex decision_mutex_;
+    std::mutex image_mutex_;
     mutable std::mutex engine_mtx_;
     mutable std::mutex profile_mtx_;
     std::unordered_map<uint32_t, KVCacheSlot> kv_slots_;

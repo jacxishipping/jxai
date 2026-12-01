@@ -1,6 +1,7 @@
 #include "tier.h"
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 
 namespace moe {
 
@@ -9,8 +10,10 @@ void LFRUTierManager::init(
     uint32_t n_experts,
     size_t max_ram_slots,
     size_t max_vram_slots,
-    float cache_route_eps
+    double cache_route_eps
 ) {
+    if (!std::isfinite(cache_route_eps) || cache_route_eps < 0.0)
+        throw std::invalid_argument("cache_route_epsilon must be finite and nonnegative");
     std::lock_guard<std::mutex> lk(mtx_);
     n_layers_ = n_layers;
     n_experts_ = n_experts;
@@ -27,6 +30,18 @@ void LFRUTierManager::init(
     total_hits_ = 0;
     total_misses_ = 0;
     total_cache_routed_ = 0;
+}
+
+void LFRUTierManager::set_cache_route_epsilon(double epsilon) {
+    if (!std::isfinite(epsilon) || epsilon < 0.0)
+        throw std::invalid_argument("cache_route_epsilon must be finite and nonnegative");
+    std::lock_guard<std::mutex> lock(mtx_);
+    cache_route_eps_ = epsilon;
+}
+
+double LFRUTierManager::cache_route_epsilon() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return cache_route_eps_;
 }
 
 uint32_t LFRUTierManager::compute_lfru_score(uint32_t frequency, uint32_t recency_val) {
@@ -129,6 +144,9 @@ std::vector<ExpertSelection> LFRUTierManager::select_experts_cache_aware(
 ) {
     std::lock_guard<std::mutex> lk(mtx_);
     top_k = std::min(top_k, n_experts);
+    if (top_k == 0) return {};
+    if (layer >= n_layers_ || n_experts != n_experts_ || !router_logits)
+        throw std::invalid_argument("Invalid MoE routing dimensions or logits pointer");
 
     struct Cand {
         uint32_t idx;
@@ -137,12 +155,14 @@ std::vector<ExpertSelection> LFRUTierManager::select_experts_cache_aware(
     };
     std::vector<Cand> cands(n_experts);
     for (uint32_t e = 0; e < n_experts; ++e) {
+        if (!std::isfinite(router_logits[e]))
+            throw std::invalid_argument("MoE router logits must be finite");
         bool res = (cache_.find(make_key(layer, e)) != cache_.end());
         cands[e] = {e, router_logits[e], res};
     }
 
     std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
-        return a.logit > b.logit;
+        return a.logit != b.logit ? a.logit > b.logit : a.idx < b.idx;
     });
 
     std::vector<bool> chosen(n_experts, false);
@@ -157,7 +177,7 @@ std::vector<ExpertSelection> LFRUTierManager::select_experts_cache_aware(
         if (!pick.resident && cache_route_eps_ > 0.0f) {
             for (uint32_t alt = top_k; alt < n_experts; ++alt) {
                 if (cands[alt].resident && !chosen[cands[alt].idx]) {
-                    if ((pick.logit - cands[alt].logit) <= cache_route_eps_) {
+                    if ((static_cast<double>(pick.logit) - cands[alt].logit) <= cache_route_eps_) {
                         pick = cands[alt];
                         routed = true;
                         total_cache_routed_++;
@@ -265,4 +285,3 @@ std::vector<LFRUTierManager::ExpertTelemetry> LFRUTierManager::snapshot_telemetr
 }
 
 } // namespace moe
-

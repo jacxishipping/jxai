@@ -1,3 +1,4 @@
+#include "file_utils.h"
 #include "llama_bridge.h"
 #include "vulkan_backend.h"
 
@@ -36,9 +37,9 @@ namespace {
 
 bool file_is_executable(const fs::path& p) {
     std::error_code ec;
-    if (!fs::exists(p, ec) || !fs::is_regular_file(p, ec)) return false;
+    if (!fs::exists(utf8_path(p), ec) || !fs::is_regular_file(utf8_path(p), ec)) return false;
 #ifdef _WIN32
-    auto ext = p.extension().string();
+    auto ext = path_utf8(p.extension());
     for (char& c : ext) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
     return ext == ".exe";
 #else
@@ -121,15 +122,15 @@ std::string http_get(const std::string& host, uint16_t port, const std::string& 
 
 bool nvidia_smi_ok() {
 #ifdef _WIN32
-    STARTUPINFOA si{};
+    STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION pi{};
-    std::string cmd = "nvidia-smi -L";
-    std::vector<char> buf(cmd.begin(), cmd.end());
+    std::wstring cmd = L"nvidia-smi -L";
+    std::vector<wchar_t> buf(cmd.begin(), cmd.end());
     buf.push_back('\0');
-    if (!::CreateProcessA(nullptr, buf.data(), nullptr, nullptr, FALSE,
+    if (!::CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE,
                           CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
         return false;
     }
@@ -164,9 +165,10 @@ LlamaGpuInfo probe_llama_gpu() {
 }
 
 std::string find_llama_server_binary(const std::string& explicit_path) {
-    if (!explicit_path.empty() && file_is_executable(explicit_path)) return explicit_path;
-    if (const char* env = std::getenv("LLAMA_SERVER")) {
-        if (file_is_executable(env)) return env;
+    if (!explicit_path.empty() && file_is_executable(utf8_path(explicit_path))) return explicit_path;
+    const std::string configured_binary = get_env_utf8("LLAMA_SERVER");
+    if (!configured_binary.empty() && file_is_executable(utf8_path(configured_binary))) {
+        return configured_binary;
     }
     const char* names[] = {
 #ifdef _WIN32
@@ -180,16 +182,17 @@ std::string find_llama_server_binary(const std::string& explicit_path) {
     dirs.push_back(fs::current_path() / "tools" / "llama");
     dirs.push_back(fs::current_path() / "tools" / "llama" / "bin");
 #ifdef _WIN32
-    char mod[MAX_PATH];
-    if (::GetModuleFileNameA(nullptr, mod, MAX_PATH) > 0) {
-        dirs.push_back(fs::path(mod).parent_path());
-        dirs.push_back(fs::path(mod).parent_path() / "tools" / "llama");
+    wchar_t mod[32768];
+    if (::GetModuleFileNameW(nullptr, mod, 32768) > 0) {
+        dirs.push_back(utf8_path(mod).parent_path());
+        dirs.push_back(utf8_path(mod).parent_path() / "tools" / "llama");
     }
 #else
     // Best-effort: argv0 not available here; also search PATH via which-like walk.
 #endif
-    if (const char* path = std::getenv("PATH")) {
-        std::string p = path;
+    const std::string environment_path = get_env_utf8("PATH");
+    if (!environment_path.empty()) {
+        const std::string& p = environment_path;
         size_t start = 0;
         while (start <= p.size()) {
 #ifdef _WIN32
@@ -198,7 +201,7 @@ std::string find_llama_server_binary(const std::string& explicit_path) {
             size_t semi = p.find(':', start);
 #endif
             std::string part = p.substr(start, semi == std::string::npos ? std::string::npos : semi - start);
-            if (!part.empty()) dirs.push_back(part);
+            if (!part.empty()) dirs.push_back(utf8_path(part));
             if (semi == std::string::npos) break;
             start = semi + 1;
         }
@@ -206,7 +209,7 @@ std::string find_llama_server_binary(const std::string& explicit_path) {
     for (const auto& dir : dirs) {
         for (const char* name : names) {
             fs::path cand = dir / name;
-            if (file_is_executable(cand)) return cand.string();
+            if (file_is_executable(cand)) return path_utf8(cand);
         }
     }
     return "";
@@ -255,7 +258,7 @@ bool start_llama_server(const LlamaBridgeConfig& cfg, const LlamaGpuInfo& gpu,
                   "See scripts/fetch_llama_server.sh (or .ps1).";
         return false;
     }
-    if (!fs::exists(cfg.model_path)) {
+    if (!fs::exists(utf8_path(cfg.model_path))) {
         err_msg = "Model not found for llama-server: " + cfg.model_path;
         return false;
     }
@@ -293,14 +296,14 @@ bool start_llama_server(const LlamaBridgeConfig& cfg, const LlamaGpuInfo& gpu,
               << "  ngl:     " << ngl << "\n";
 
 #ifdef _WIN32
-    STARTUPINFOA si{};
+    STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
-    std::string cmdline = cmd.str();
-    std::vector<char> buf(cmdline.begin(), cmdline.end());
+    std::wstring cmdline = utf8_to_wide(cmd.str());
+    std::vector<wchar_t> buf(cmdline.begin(), cmdline.end());
     buf.push_back('\0');
-    DWORD flags = CREATE_NEW_PROCESS_GROUP;
-    if (!::CreateProcessA(nullptr, buf.data(), nullptr, nullptr, FALSE, flags,
+    DWORD flags = CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
+    if (!::CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, flags,
                           nullptr, nullptr, &si, &pi)) {
         err_msg = "CreateProcess failed for llama-server (err=" +
                   std::to_string(::GetLastError()) + ")";

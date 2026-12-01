@@ -1,3 +1,4 @@
+#include "file_utils.h"
 #include "tokenizer.h"
 #include <algorithm>
 #include <cstdint>
@@ -286,7 +287,7 @@ bool Tokenizer::load_from_model(const ModelFile& mf) {
         std::string dir = (slash == std::string::npos) ? "" : model_path.substr(0, slash + 1);
         {
             std::string tj_path = dir + "tokenizer.json";
-            std::ifstream probe(tj_path);
+            std::ifstream probe(utf8_path(tj_path));
             if (probe.good()) {
                 probe.close();
                 if (load_tokenizer_json(tj_path) && !vocab_.empty()) {
@@ -504,7 +505,7 @@ static bool tj_parse_u32_strict(const std::string& s, uint32_t& out) {
 }
 
 bool Tokenizer::load_tokenizer_json(const std::string& json_path) {
-    std::ifstream ifs(json_path, std::ios::binary);
+    std::ifstream ifs(utf8_path(json_path), std::ios::binary);
     if (!ifs.good()) return false;
     std::string js((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
     if (js.empty()) return false;
@@ -958,4 +959,3 @@ std::string StreamingUTF8Decoder::flush() {
 }
 
 } // namespace moe
-

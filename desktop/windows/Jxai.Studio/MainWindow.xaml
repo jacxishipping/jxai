@@ -1,0 +1,194 @@
+<Window x:Class="Jxai.Studio.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:core="using:Jxai.Core"
+    Title="JXAI Studio">
+  <Window.SystemBackdrop><MicaBackdrop /></Window.SystemBackdrop>
+  <Grid x:Name="Root" Loaded="Root_Loaded">
+    <Grid.RowDefinitions><RowDefinition Height="48" /><RowDefinition Height="*" /></Grid.RowDefinitions>
+    <Grid.KeyboardAccelerators>
+      <KeyboardAccelerator Key="N" Modifiers="Control" Invoked="NewChat_Accelerator" />
+      <KeyboardAccelerator Key="L" Modifiers="Control" Invoked="FocusPrompt_Accelerator" />
+      <KeyboardAccelerator Key="E" Modifiers="Control" Invoked="Export_Accelerator" />
+      <KeyboardAccelerator Key="Escape" Invoked="Stop_Accelerator" />
+    </Grid.KeyboardAccelerators>
+    <Grid x:Name="TitleBar" Background="Transparent" Padding="20,0,160,0">
+      <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+        <FontIcon Glyph="&#xE950;" FontSize="18" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+        <TextBlock Text="JXAI Studio" FontWeight="SemiBold" VerticalAlignment="Center" />
+        <TextBlock Text="WINDOWS 11" Style="{StaticResource SectionLabel}" VerticalAlignment="Center" Margin="8,0,0,0" />
+      </StackPanel>
+    </Grid>
+    <NavigationView x:Name="Nav" Grid.Row="1" PaneDisplayMode="Auto" OpenPaneLength="224"
+        IsBackButtonVisible="Collapsed" IsPaneToggleButtonVisible="True" IsSettingsVisible="True"
+        SelectionChanged="Nav_SelectionChanged" ExpandedModeThresholdWidth="1100" CompactModeThresholdWidth="700">
+      <NavigationView.MenuItems>
+        <NavigationViewItem Content="Workspace" Tag="chat" Icon="Comment" IsSelected="True" />
+        <NavigationViewItem Content="Models &amp; engine" Tag="models" Icon="Library" />
+        <NavigationViewItem Content="Diagnostics" Tag="diagnostics" Icon="ViewAll" />
+      </NavigationView.MenuItems>
+      <NavigationView.PaneCustomContent>
+        <StackPanel Margin="12,20,12,0" Spacing="12">
+          <TextBlock Text="CONVERSATIONS" Style="{StaticResource SectionLabel}" Margin="8,0" />
+          <Button Content="New conversation" Click="NewChat_Click" HorizontalAlignment="Stretch" AccessKey="N" />
+          <ListView x:Name="SessionList" SelectionChanged="SessionList_SelectionChanged" MaxHeight="420"
+              AutomationProperties.Name="Saved conversations" SelectionMode="Single">
+            <ListView.ItemTemplate><DataTemplate x:DataType="core:ChatSession"><TextBlock Text="{x:Bind Title, Mode=OneWay}" TextTrimming="CharacterEllipsis" MaxWidth="166" /></DataTemplate></ListView.ItemTemplate>
+          </ListView>
+        </StackPanel>
+      </NavigationView.PaneCustomContent>
+      <Grid Padding="24,16,24,16" Background="{ThemeResource LayerFillColorDefaultBrush}">
+        <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+        <InfoBar x:Name="Notice" IsOpen="False" IsClosable="True" Margin="0,0,0,12" />
+        <Grid x:Name="ChatPage" Grid.Row="1" RowSpacing="16">
+          <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+          <Grid ColumnSpacing="12">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+            <StackPanel Spacing="4">
+              <TextBlock Text="Your local workspace" Style="{ThemeResource TitleTextBlockStyle}" TextWrapping="Wrap" />
+              <TextBlock Text="Private by default. Connected to your inference engine." Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+            </StackPanel>
+            <Button Grid.Column="1" VerticalAlignment="Center" AutomationProperties.Name="Conversation actions" ToolTipService.ToolTip="Conversation actions">
+              <FontIcon Glyph="&#xE712;" />
+              <Button.Flyout><MenuFlyout>
+                <MenuFlyoutItem Text="New conversation  (Ctrl+N)" Click="NewChat_Click" />
+                <MenuFlyoutItem Text="Rename conversation" Click="Rename_Click" />
+                <MenuFlyoutItem Text="Export Markdown  (Ctrl+E)" Click="Export_Click" />
+                <MenuFlyoutSeparator />
+                <MenuFlyoutItem Text="Delete conversation" Click="Delete_Click" />
+              </MenuFlyout></Button.Flyout>
+            </Button>
+          </Grid>
+          <Grid Grid.Row="1">
+            <ScrollViewer x:Name="TranscriptScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                ViewChanged="TranscriptScroll_ViewChanged">
+              <ItemsControl x:Name="Transcript" HorizontalContentAlignment="Stretch" Margin="0,0,8,0">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="core:ChatMessage">
+                    <Border Style="{StaticResource Surface}" Margin="0,0,0,12">
+                      <StackPanel Spacing="12">
+                        <Grid>
+                          <TextBlock Text="{x:Bind Label}" Style="{StaticResource SectionLabel}" VerticalAlignment="Center" />
+                          <Button HorizontalAlignment="Right" Click="CopyMessage_Click" Tag="{x:Bind}" ToolTipService.ToolTip="Copy message" AutomationProperties.Name="Copy message">
+                            <FontIcon Glyph="&#xE8C8;" FontSize="14" />
+                          </Button>
+                        </Grid>
+                        <TextBlock Text="{x:Bind Content, Mode=OneWay}" TextWrapping="Wrap" IsTextSelectionEnabled="True" FontSize="15" LineHeight="24" />
+                        <Expander Header="Reasoning" HorizontalAlignment="Stretch" IsExpanded="False" Loaded="Reasoning_Loaded" Tag="{x:Bind}">
+                          <TextBlock Text="{x:Bind Reasoning, Mode=OneWay}" TextWrapping="Wrap" IsTextSelectionEnabled="True" FontFamily="Cascadia Code, Consolas" FontSize="13" />
+                        </Expander>
+                      </StackPanel>
+                    </Border>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </ScrollViewer>
+            <StackPanel x:Name="EmptyState" HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="460" Spacing="16" Padding="24">
+              <FontIcon Glyph="&#xE950;" FontSize="40" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" HorizontalAlignment="Left" />
+              <TextBlock Text="Room to think." Style="{ThemeResource TitleLargeTextBlockStyle}" />
+              <TextBlock Text="Ask a question, explore an idea, or work through a problem. Choose a GGUF model in Models &amp; engine to get started." TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+              <StackPanel Orientation="Horizontal" Spacing="8">
+                <Button Content="Choose a model" Click="OpenModels_Click" />
+                <Button Content="Try a prompt" Click="ExamplePrompt_Click" />
+              </StackPanel>
+            </StackPanel>
+          </Grid>
+          <Border Grid.Row="2" Style="{StaticResource Surface}" Padding="16">
+            <StackPanel Spacing="12">
+              <TextBox x:Name="Prompt" PlaceholderText="Message JXAI..." AcceptsReturn="True" TextWrapping="Wrap" MinHeight="80" MaxHeight="200"
+                  BorderThickness="0" Background="Transparent" KeyDown="Prompt_KeyDown" AllowDrop="True" DragOver="Prompt_DragOver" Drop="Prompt_Drop"
+                  AutomationProperties.Name="Message prompt" />
+              <Grid ColumnSpacing="8">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                <TextBlock x:Name="GenerationStatus" Text="Ctrl+Enter to send. Drop a text file to add context." TextWrapping="Wrap" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" />
+                <Button x:Name="StopButton" Grid.Column="1" Content="Stop" Click="Stop_Click" IsEnabled="False" />
+                <Button x:Name="SendButton" Grid.Column="2" Content="Send" Click="Send_Click" Style="{StaticResource AccentButtonStyle}" AccessKey="S" />
+              </Grid>
+            </StackPanel>
+          </Border>
+        </Grid>
+        <ScrollViewer x:Name="ModelsPage" Grid.Row="1" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+          <StackPanel MaxWidth="1000" HorizontalAlignment="Stretch" Spacing="20" Padding="0,0,8,24">
+            <TextBlock Text="Models &amp; engine" Style="{ThemeResource TitleTextBlockStyle}" />
+            <TextBlock Text="Run a real GGUF locally, or connect to an engine you already manage." TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+            <Border Style="{StaticResource Surface}"><StackPanel Spacing="16">
+              <TextBlock Text="LOCAL ENGINE" Style="{StaticResource SectionLabel}" />
+              <TextBox x:Name="ModelPathBox" Header="GGUF model path" IsReadOnly="True" PlaceholderText="No model selected" />
+              <StackPanel Orientation="Horizontal" Spacing="8">
+                <Button x:Name="BrowseButton" Content="Browse GGUF" Click="BrowseModel_Click" />
+                <Button x:Name="StartEngineButton" Content="Start engine" Click="StartEngine_Click" Style="{StaticResource AccentButtonStyle}" />
+                <Button x:Name="StopEngineButton" Content="Stop engine" Click="StopEngine_Click" IsEnabled="False" />
+              </StackPanel>
+              <TextBlock x:Name="EnginePathLabel" TextWrapping="Wrap" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+              <TextBlock Text="Only the engine started by this app can be stopped here. Inference is CPU-based; GPU detection does not mean GPU acceleration." TextWrapping="Wrap" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+            </StackPanel></Border>
+            <Border Style="{StaticResource Surface}"><StackPanel Spacing="16">
+              <TextBlock Text="CONNECTED MODELS" Style="{StaticResource SectionLabel}" />
+              <Button Content="Refresh model list" Click="RefreshModels_Click" />
+              <TextBlock x:Name="ModelListHint" Text="Connect an engine to discover its available models." TextWrapping="Wrap" />
+              <ComboBox x:Name="ModelPicker" Header="Engine model" HorizontalAlignment="Stretch" SelectionChanged="ModelPicker_SelectionChanged" AutomationProperties.Name="Inference model">
+                <ComboBox.ItemTemplate><DataTemplate x:DataType="core:ModelInfo"><TextBlock Text="{x:Bind Id}" TextTrimming="CharacterEllipsis" /></DataTemplate></ComboBox.ItemTemplate>
+              </ComboBox>
+              <Button x:Name="LoadModelButton" Content="Load selected model" Click="LoadModel_Click" IsEnabled="False" />
+              <TextBlock Text="Local catalog models must be loaded before chatting. Switching models affects all clients using this engine." FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+            </StackPanel></Border>
+          </StackPanel>
+        </ScrollViewer>
+        <ScrollViewer x:Name="DiagnosticsPage" Grid.Row="1" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+          <StackPanel Spacing="20" Padding="0,0,8,24">
+            <TextBlock Text="Diagnostics" Style="{ThemeResource TitleTextBlockStyle}" />
+            <TextBlock Text="Live engine telemetry. No simulated hardware or performance numbers." Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+            <Border Style="{StaticResource Surface}"><StackPanel Spacing="12">
+              <TextBlock Text="ENGINE &amp; HARDWARE" Style="{StaticResource SectionLabel}" />
+              <TextBlock x:Name="HardwareText" Text="Waiting for a connection." TextWrapping="Wrap" IsTextSelectionEnabled="True" LineHeight="26" />
+              <ProgressBar x:Name="MemoryBar" Minimum="0" Maximum="100" Value="0" AutomationProperties.Name="Engine memory usage percentage" />
+              <TextBlock x:Name="MemoryText" Text="Memory: not reported" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+              <TextBlock x:Name="TelemetryText" Text="No engine telemetry yet." TextWrapping="Wrap" LineHeight="26" />
+              <Button Content="Copy diagnostics" Click="CopyDiagnostics_Click" />
+            </StackPanel></Border>
+            <Border Style="{StaticResource Surface}"><StackPanel Spacing="12">
+              <TextBlock Text="MANAGED ENGINE LOG" Style="{StaticResource SectionLabel}" />
+              <TextBox x:Name="EngineLog" IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap" Height="260" FontFamily="Cascadia Code, Consolas" FontSize="12" PlaceholderText="Engine output will appear here. Credentials are never intentionally logged." AutomationProperties.Name="Engine log" />
+            </StackPanel></Border>
+          </StackPanel>
+        </ScrollViewer>
+        <ScrollViewer x:Name="SettingsPage" Grid.Row="1" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+          <StackPanel MaxWidth="900" Spacing="20" Padding="0,0,8,24">
+            <TextBlock Text="Settings" Style="{ThemeResource TitleTextBlockStyle}" />
+            <Border Style="{StaticResource Surface}"><StackPanel Spacing="16">
+              <TextBlock Text="CONNECTION" Style="{StaticResource SectionLabel}" />
+              <TextBox x:Name="EndpointBox" Header="Engine URL" PlaceholderText="http://127.0.0.1:8001" />
+              <PasswordBox x:Name="ApiKeyBox" Header="API key (optional)" />
+              <CheckBox x:Name="RememberKeyBox" Content="Remember API key in Windows Credential Locker" />
+              <TextBlock Text="Remote connections require HTTPS. Keys are never stored in the settings JSON." TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="12" />
+            </StackPanel></Border>
+            <Border Style="{StaticResource Surface}"><StackPanel Spacing="16">
+              <TextBlock Text="GENERATION" Style="{StaticResource SectionLabel}" />
+              <TextBox x:Name="SystemPromptBox" Header="System prompt" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="88" MaxHeight="180" />
+              <NumberBox x:Name="TemperatureBox" Header="Temperature" Minimum="0" Maximum="5" SmallChange="0.1" SpinButtonPlacementMode="Compact" />
+              <NumberBox x:Name="MaxTokensBox" Header="Maximum response tokens" Minimum="1" Maximum="32768" SmallChange="128" SpinButtonPlacementMode="Compact" />
+              <TextBlock Text="The engine may enforce a lower per-request token limit." TextWrapping="Wrap" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+              <NumberBox x:Name="ThreadsBox" Header="CPU threads (0 = automatic; applies on engine restart)" Minimum="0" Maximum="1024" SpinButtonPlacementMode="Compact" />
+            </StackPanel></Border>
+            <Border Style="{StaticResource Surface}"><StackPanel Spacing="16">
+              <TextBlock Text="APPEARANCE &amp; LIFECYCLE" Style="{StaticResource SectionLabel}" />
+              <ComboBox x:Name="ThemePicker" Header="App theme" HorizontalAlignment="Stretch">
+                <ComboBoxItem Content="Use Windows setting" Tag="Default" /><ComboBoxItem Content="Light" Tag="Light" /><ComboBoxItem Content="Dark" Tag="Dark" />
+              </ComboBox>
+              <CheckBox x:Name="StopOnExitBox" Content="Stop the engine started by Studio when the app closes" />
+              <TextBlock Text="Ctrl+N: new chat    Ctrl+L: focus prompt    Ctrl+E: export    Esc: stop generation" TextWrapping="Wrap" FontSize="12" />
+            </StackPanel></Border>
+            <Button x:Name="SaveSettingsButton" Content="Save &amp; reconnect" Click="SaveSettings_Click" Style="{StaticResource AccentButtonStyle}" />
+            <TextBlock Text="JXAI Studio / WinUI 3 / Windows App SDK / Windows 11 SDK 26100" Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="12" TextWrapping="Wrap" />
+          </StackPanel>
+        </ScrollViewer>
+        <Grid Grid.Row="2" Margin="0,16,0,0" ColumnSpacing="10">
+          <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+          <ProgressRing x:Name="ConnectionProgress" Width="16" Height="16" IsActive="False" />
+          <TextBlock x:Name="ConnectionText" Grid.Column="1" Text="Connecting..." FontSize="12" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite" />
+          <Button Grid.Column="2" Content="Reconnect" Click="Reconnect_Click" Padding="10,3" FontSize="12" />
+        </Grid>
+      </Grid>
+    </NavigationView>
+  </Grid>
+</Window>

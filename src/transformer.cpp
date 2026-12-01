@@ -114,90 +114,6 @@ bool validate_sampler_config(const SamplerConfig& cfg, std::string& err_msg) {
     return true;
 }
 
-void KVCacheSlot::init(uint32_t id, const ModelHyperparams& hp) {
-    slot_id = id;
-    seq_pos = 0;
-    compactions = 0;
-    token_history.clear();
-    size_t kv_dim = static_cast<size_t>(hp.kv_dim);
-    uint32_t alloc_seq = std::max(1u, hp.kv_cache_capacity);
-    // Checked allocation: kv_dim/capacity come from model metadata via
-    // bind_tensors() (validated + RAM-guarded there), but init() must not
-    // trust them blindly — a wrapped size_t here used to allocate a
-    // too-small cache that forward_token would then write past.
-    if (kv_dim == 0 || hp.n_layers == 0 ||
-        alloc_seq > (SIZE_MAX / 2) / std::max<size_t>(kv_dim, 1)) {
-        throw std::runtime_error("KVCacheSlot::init: unreasonable KV dimensions (kv_dim=" +
-                                 std::to_string(kv_dim) + ", capacity=" +
-                                 std::to_string(alloc_seq) + ", layers=" +
-                                 std::to_string(hp.n_layers) + ")");
-    }
-    size_t cap = static_cast<size_t>(alloc_seq) * kv_dim;
-    k_cache.assign(hp.n_layers, std::vector<uint16_t>(cap, 0));
-    v_cache.assign(hp.n_layers, std::vector<uint16_t>(cap, 0));
-}
-
-void KVCacheSlot::clear() {
-    seq_pos = 0;
-    token_history.clear();
-    for (auto& k : k_cache) std::fill(k.begin(), k.end(), static_cast<uint16_t>(0));
-    for (auto& v : v_cache) std::fill(v.begin(), v.end(), static_cast<uint16_t>(0));
-}
-
-void KVCacheSlot::rollback(uint32_t new_seq_pos) {
-    if (new_seq_pos < seq_pos) {
-        seq_pos = new_seq_pos;
-    }
-    if (token_history.size() > new_seq_pos) {
-        token_history.resize(new_seq_pos);
-    }
-}
-
-void KVCacheSlot::compact(const ModelHyperparams& hp, uint32_t keep_recent) {
-    const uint32_t sink_tokens = 4;
-    // Clamp keep_recent to what actually exists: a caller passing
-    // max_seq_len/2 while the cache capacity is much smaller (RAM-guarded
-    // models) used to make `seq_pos - keep_recent` underflow to a huge
-    // uint32, and the memmove below then read/wrote far out of bounds.
-    // (generate_stream used to pass hp_.max_seq_len / 2; it now passes
-    // kv_cache_capacity / 2, and this clamp is the backstop.)
-    if (seq_pos > sink_tokens && keep_recent > seq_pos - sink_tokens) {
-        keep_recent = seq_pos - sink_tokens;
-    }
-    if (seq_pos <= sink_tokens + keep_recent) return;
-    if (k_cache.size() < hp.n_layers || v_cache.size() < hp.n_layers) return;
-
-    uint32_t new_len = sink_tokens + keep_recent;
-    uint32_t src_start = seq_pos - keep_recent;
-    size_t kv_dim = static_cast<size_t>(hp.kv_dim);
-
-    for (uint32_t l = 0; l < hp.n_layers; ++l) {
-        std::memmove(
-            k_cache[l].data() + sink_tokens * kv_dim,
-            k_cache[l].data() + src_start * kv_dim,
-            keep_recent * kv_dim * sizeof(uint16_t)
-        );
-        std::memmove(
-            v_cache[l].data() + sink_tokens * kv_dim,
-            v_cache[l].data() + src_start * kv_dim,
-            keep_recent * kv_dim * sizeof(uint16_t)
-        );
-    }
-    seq_pos = new_len;
-    // Keep token_history consistent with the KV window: the old code kept
-    // the FIRST new_len tokens (resize), while the KV cache kept the sink
-    // + the most RECENT tokens — so history and cache disagreed after a
-    // compaction (repetition penalty scored dropped tokens; the LCP
-    // prefix-reuse check could match tokens no longer cached).
-    if (token_history.size() > new_len) {
-        size_t hist_src = token_history.size() - keep_recent;
-        if (hist_src < sink_tokens) hist_src = sink_tokens;
-        token_history.erase(token_history.begin() + sink_tokens,
-                            token_history.begin() + hist_src);
-    }
-    compactions++;
-}
-
 void MoETransformerEngine::rms_norm(float* out, const float* x, const float* weight, int64_t size, float eps) {
     float ss = vec_dot_f32(x, x, size);
     float inv_rms = 1.0f / std::sqrt((ss / static_cast<float>(size)) + eps);
@@ -2062,7 +1978,7 @@ bool MoETransformerEngine::load_model(const std::string& path, std::string& err_
         return false;
     }
 
-    if (!io_engine_.init({path}, err_msg)) {
+    if (!io_engine_.init({model_file_.path()}, err_msg)) {
         return false;
     }
 
@@ -2074,11 +1990,16 @@ bool MoETransformerEngine::load_model(const std::string& path, std::string& err_
     size_t total_experts = static_cast<size_t>(hp_.n_layers) * static_cast<size_t>(hp_.n_experts);
     size_t vram_slots = (hp_.n_experts <= 1) ? total_experts : std::max<size_t>(4, total_experts / 4);
     size_t ram_slots  = (hp_.n_experts <= 1) ? total_experts : std::max<size_t>(4, total_experts / 4);
-    tier_mgr_.init(hp_.n_layers, hp_.n_experts, ram_slots, vram_slots, 0.08f);
+    tier_mgr_.init(hp_.n_layers, hp_.n_experts, ram_slots, vram_slots);
 
     kv_slots_.clear();
+    runtime_limits_ = RuntimeLimits{};
+    runtime_limits_.inference_queue_capacity = static_cast<uint32_t>(inference_scheduler_->snapshot().queue_capacity);
+    if (hw_.avail_ram_bytes)
+        runtime_limits_.kv_cache_memory_bytes = std::max<uint64_t>(1ull << 20, std::min<uint64_t>(1024ull << 20, hw_.avail_ram_bytes / 4));
+    kv_budget_ = std::make_shared<KVPageBudget>(runtime_limits_.paged_attention_blocks, runtime_limits_.kv_cache_memory_bytes);
     KVCacheSlot slot0;
-    slot0.init(0, hp_);
+    slot0.init(0, hp_, kv_budget_);
     kv_slots_[0] = std::move(slot0);
 
     loaded_ = true;
@@ -2266,37 +2187,7 @@ bool MoETransformerEngine::bind_tensors(std::string& err_msg) {
     }
     hp_.rope_dim = model_file_.get_u32(pfx + ".rope.dimension_count", hp_.head_dim);
 
-    // KV cache capacity: up to min(max_seq_len, 32768), but never let the
-    // FP16 K+V cache (n_layers * capacity * kv_dim * 2 arrays * 2 bytes)
-    // exceed 25% of available RAM. Halve until it fits (floor 256 tokens).
-    // (n_layers/kv_dim are range-validated above, so the estimate below
-    // cannot overflow uint64.)
-    {
-        uint32_t cap = std::min<uint32_t>(hp_.max_seq_len, 32768);
-        if (cap == 0) cap = 2048;
-        uint64_t avail = hw_.avail_ram_bytes;
-        if (avail == 0) {
-            // query_hardware_specs() could not determine RAM: assume a
-            // conservative 2 GiB instead of skipping the guard entirely
-            // (the old code allocated the full 32768-token cache, which
-            // is ~10 GB for an 80-layer kv_dim-1024 model).
-            std::cerr << "[BIND] WARNING: available RAM unknown — assuming 2 GiB for the KV-cache budget.\n";
-            avail = 2ull << 30;
-        }
-        if (hp_.n_layers > 0 && hp_.kv_dim > 0) {
-            // Large models leave less headroom for page cache + activations —
-            // keep KV under 20% of RAM when the dense backbone exceeds 1.5 GiB.
-            const uint64_t dense_est = model_file_.file_size();
-            uint64_t budget = (dense_est >= (1536ull << 20)) ? (avail / 5) : (avail / 4);
-            while (cap > 256) {
-                uint64_t est = static_cast<uint64_t>(hp_.n_layers) * cap *
-                               static_cast<uint64_t>(hp_.kv_dim) * 2ull * 2ull;
-                if (est <= budget) break;
-                cap /= 2;
-            }
-        }
-        hp_.kv_cache_capacity = cap;
-    }
+    hp_.kv_cache_capacity = std::min<uint32_t>(hp_.max_seq_len, 262144);
 
     out_norm_ = model_file_.find_tensor("output_norm.weight");
     lm_head_  = model_file_.find_tensor("output.weight");
@@ -2802,22 +2693,6 @@ bool MoETransformerEngine::bind_tensors(std::string& err_msg) {
         }
     }
 
-    // Re-check the KV-capacity guard with the FINAL kv_dim: per-layer
-    // overrides above can raise kv_dim above the layer-0 value the first
-    // guard used, so the slots would allocate more than the budget.
-    {
-        uint64_t avail = hw_.avail_ram_bytes;
-        if (avail == 0) avail = 2ull << 30; // same fallback as above
-        uint64_t budget = avail / 4;
-        uint32_t cap = hp_.kv_cache_capacity;
-        while (cap > 256) {
-            uint64_t est = static_cast<uint64_t>(hp_.n_layers) * cap *
-                           static_cast<uint64_t>(hp_.kv_dim) * 2ull * 2ull;
-            if (est <= budget) break;
-            cap /= 2;
-        }
-        hp_.kv_cache_capacity = cap;
-    }
     if (hp_.n_experts_used > hp_.n_experts) {
         err_msg = "expert_used_count (" + std::to_string(hp_.n_experts_used) +
                   ") exceeds expert_count (" + std::to_string(hp_.n_experts) +
@@ -2832,14 +2707,14 @@ KVCacheSlot& MoETransformerEngine::get_or_create_slot(uint32_t slot_id) {
     auto it = kv_slots_.find(slot_id);
     if (it == kv_slots_.end()) {
         KVCacheSlot s;
-        s.init(slot_id, hp_);
+        s.init(slot_id, hp_, kv_budget_);
         it = kv_slots_.emplace(slot_id, std::move(s)).first;
     }
     return it->second;
 }
 
-void MoETransformerEngine::reset_slot(uint32_t slot_id) {
-    std::lock_guard<std::mutex> lk(engine_mtx_);
+void MoETransformerEngine::reset_slot(uint32_t slot_id, std::stop_token cancellation) {
+    auto lk = lock_for_inference(engine_mtx_, cancellation);
     auto it = kv_slots_.find(slot_id);
     if (it != kv_slots_.end()) it->second.clear();
 }
@@ -2848,6 +2723,8 @@ bool MoETransformerEngine::clear_slot(uint32_t slot_id) {
     std::lock_guard<std::mutex> lk(engine_mtx_);
     auto it = kv_slots_.find(slot_id);
     if (it != kv_slots_.end()) {
+        if (it->second.reservations != 0)
+            throw InferenceLimitError(409, "slot_busy", "Cannot delete a KV slot while inference holds a reservation.");
         it->second.clear();
         kv_slots_.erase(it);
         return true;
@@ -2856,15 +2733,15 @@ bool MoETransformerEngine::clear_slot(uint32_t slot_id) {
 }
 
 size_t MoETransformerEngine::active_slot_count() const {
-    std::unique_lock<std::mutex> lk(engine_mtx_, std::try_to_lock);
-    if (!lk.owns_lock()) return 1;
-    return kv_slots_.size();
+    std::lock_guard<std::mutex> lk(engine_mtx_);
+    return std::count_if(kv_slots_.begin(), kv_slots_.end(), [](const auto& entry) {
+        return entry.first < 64 && (entry.second.seq_pos != 0 || entry.second.reservations != 0);
+    });
 }
 
 std::vector<KVSlotSummary> MoETransformerEngine::list_slots() const {
     std::lock_guard<std::mutex> lk(engine_mtx_);
     std::vector<KVSlotSummary> out;
-    size_t kv_dim = static_cast<size_t>(hp_.n_kv_heads) * static_cast<size_t>(hp_.head_dim);
     for (const auto& [id, slot] : kv_slots_) {
         KVSlotSummary sum;
         sum.slot_id = id;
@@ -2872,7 +2749,7 @@ std::vector<KVSlotSummary> MoETransformerEngine::list_slots() const {
         sum.pages_allocated = slot.pages_allocated();
         sum.compactions = slot.compactions;
         sum.token_count = slot.token_history.size();
-        sum.memory_bytes = static_cast<size_t>(slot.pages_allocated()) * KV_BLOCK_TOKENS * hp_.kv_dim * sizeof(uint16_t) * hp_.n_layers * 2;
+        sum.memory_bytes = slot.memory_bytes();
         out.push_back(sum);
     }
     std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.slot_id < b.slot_id; });
@@ -2882,15 +2759,20 @@ std::vector<KVSlotSummary> MoETransformerEngine::list_slots() const {
 PagedBlockStats MoETransformerEngine::paged_block_stats() const {
     std::lock_guard<std::mutex> lk(engine_mtx_);
     PagedBlockStats st;
-    st.total_blocks = 2048;
-    st.used_blocks = 0;
-    size_t kv_dim = static_cast<size_t>(hp_.n_kv_heads) * static_cast<size_t>(hp_.head_dim);
-    for (const auto& [id, slot] : kv_slots_) {
-        st.used_blocks += slot.pages_allocated();
+    const auto budget = kv_budget_->snapshot();
+    st.block_bytes = static_cast<uint64_t>(hp_.n_layers) * hp_.kv_dim * KV_BLOCK_TOKENS * 4;
+    st.total_blocks = std::min<uint64_t>(budget.max_blocks, budget.max_bytes / std::max<uint64_t>(1, st.block_bytes));
+    for (const auto& entry : kv_slots_) {
+        st.used_blocks += entry.second.pages_allocated();
+        st.memory_bytes += entry.second.memory_bytes();
     }
-    st.free_blocks = (st.total_blocks > st.used_blocks) ? (st.total_blocks - st.used_blocks) : 0;
-    st.block_size_tokens = KV_BLOCK_TOKENS;
-    st.memory_bytes = st.used_blocks * KV_BLOCK_TOKENS * hp_.kv_dim * sizeof(uint16_t) * hp_.n_layers * 2;
+    st.free_blocks = std::min<uint64_t>(budget.max_blocks - std::min(budget.max_blocks, budget.used_blocks),
+        (budget.max_bytes - std::min(budget.max_bytes, budget.used_bytes)) / std::max<uint64_t>(1, st.block_bytes));
+    st.memory_budget_bytes = budget.max_bytes;
+    st.global_memory_bytes = budget.used_bytes;
+    st.global_used_blocks = budget.used_blocks;
+    st.global_block_limit = budget.max_blocks;
+    st.active_leases = budget.active_leases;
     return st;
 }
 
@@ -2899,14 +2781,55 @@ std::vector<ProfileSample> MoETransformerEngine::recent_profiles() const {
     return std::vector<ProfileSample>(profile_history_.begin(), profile_history_.end());
 }
 
+namespace {
+
+class ExpertPrefetchBatch {
+    std::stop_source source_;
+    struct ForwardStop {
+        std::stop_source* source;
+        void operator()() const noexcept { source->request_stop(); }
+    };
+    std::stop_callback<ForwardStop> parent_stop_;
+public:
+    std::unordered_map<uint32_t, std::future<StreamedExpertWeights>> futures;
+    explicit ExpertPrefetchBatch(std::stop_token parent)
+        : parent_stop_(parent, ForwardStop{&source_}) {}
+    ~ExpertPrefetchBatch() {
+        source_.request_stop();
+        for (auto& entry : futures) if (entry.second.valid()) entry.second.wait();
+    }
+    std::stop_token token() const { return source_.get_token(); }
+};
+
+}
+
+#ifdef MOE_INFERENCE_TESTING
+void MoETransformerEngine::configure_inference_io_for_tests(std::shared_ptr<PilotIOTestHooks> hooks, bool stream_experts, bool invalid_ranges) {
+    std::lock_guard<std::mutex> lock(engine_mtx_);
+    io_engine_.set_test_hooks(std::move(hooks));
+    if (stream_experts) {
+        const auto total = static_cast<size_t>(hp_.n_layers) * hp_.n_experts;
+        tier_mgr_.init(hp_.n_layers, hp_.n_experts, total, total, runtime_limits_.cache_route_epsilon);
+        for (auto& layer : layers_) for (auto& slice : layer.expert_slices) {
+            slice.gate_mapped_ptr = nullptr;
+            slice.up_mapped_ptr = nullptr;
+            slice.down_mapped_ptr = nullptr;
+            if (invalid_ranges) slice.gate_offset = std::numeric_limits<uint64_t>::max();
+        }
+    }
+}
+#endif
+
 std::vector<float> MoETransformerEngine::forward_token(
     uint32_t token_id,
     uint32_t slot_id,
     ProfileSample* out_profile,
     bool compute_logits,
-    std::vector<float>* out_hidden
+    std::vector<float>* out_hidden,
+    std::stop_token cancellation
 ) {
-    std::lock_guard<std::mutex> lk(engine_mtx_);
+    auto admission = inference_scheduler_->acquire(cancellation);
+    auto lk = lock_for_inference(engine_mtx_, cancellation);
     // --- Workstream C: entry guards. An empty return means "no logits"
     // (not loaded / bad slot / bad token / no KV room). Callers MUST
     // check for empty logits (generate_stream does) instead of sampling
@@ -2920,6 +2843,8 @@ std::vector<float> MoETransformerEngine::forward_token(
                   << kMaxUserSlot << ", scratch 8888/9998/9999)\n";
         return {};
     }
+    if (slot_id < 64 && slot_id >= runtime_limits_.active_slots)
+        throw InferenceLimitError(400, "slot_limit_exceeded", "cache_slot must be below the configured active_slots limit.");
     if (token_id >= hp_.vocab_size) {
         std::cerr << "[FORWARD] rejected: token_id " << token_id << " >= vocab_size "
                   << hp_.vocab_size << "\n";
@@ -2936,16 +2861,15 @@ std::vector<float> MoETransformerEngine::forward_token(
 
     tier_mgr_.step_tick();
     KVCacheSlot& slot = get_or_create_slot(slot_id);
-    if (slot.seq_pos >= hp_.kv_cache_capacity) {
-        slot.compact(hp_, hp_.kv_cache_capacity / 2);
-    }
-    // Compaction must make room; if it could not, running would write
-    // past the KV cache (pos is used as a direct index into k/v_cache).
-    if (slot.seq_pos >= hp_.kv_cache_capacity) {
-        std::cerr << "[FORWARD] rejected: slot " << slot_id << " seq_pos " << slot.seq_pos
-                  << " >= KV capacity " << hp_.kv_cache_capacity << " after compaction\n";
-        return {};
-    }
+    if (slot.seq_pos >= context_limit_locked())
+        throw InferenceLimitError(400, "context_length_exceeded", "The configured context limit was reached.");
+    struct TokenStepGuard {
+        KVCacheSlot& slot;
+        uint32_t position;
+        bool committed = false;
+        ~TokenStepGuard() { if (!committed) slot.rollback(position); }
+    } token_step{slot, slot.seq_pos};
+    slot.ensure_tokens(slot.seq_pos + 1);
     const uint32_t pos = slot.seq_pos;
     slot.token_history.push_back(token_id);
 
@@ -3015,9 +2939,10 @@ std::vector<float> MoETransformerEngine::forward_token(
     }
 
     // Map holding PILOT async prefetch futures for Layer L+1
-    std::unordered_map<uint32_t, std::future<StreamedExpertWeights>> prefetched_futures;
+    std::unique_ptr<ExpertPrefetchBatch> prefetched;
 
     for (uint32_t l = 0; l < hp_.n_layers; ++l) {
+        throw_if_cancelled(cancellation);
         const LayerDenseWeights& lw = layers_[l];
         const uint32_t q_dim = lw.q_dim > 0 ? lw.q_dim : max_q_dim;
         const uint32_t kv_dim = lw.kv_dim > 0 ? lw.kv_dim : max_kv_dim;
@@ -3089,8 +3014,8 @@ std::vector<float> MoETransformerEngine::forward_token(
 
         const uint32_t kv_layer = lw.kv_source_layer;
         if (!lw.shares_kv) {
-            uint16_t* k_slot = slot.k_cache[kv_layer].data() + static_cast<size_t>(pos) * max_kv_dim;
-            uint16_t* v_slot = slot.v_cache[kv_layer].data() + static_cast<size_t>(pos) * max_kv_dim;
+            uint16_t* k_slot = slot.key(kv_layer, pos);
+            uint16_t* v_slot = slot.value(kv_layer, pos);
             for (uint32_t i = 0; i < kv_dim; ++i) {
                 k_slot[i] = fp32_to_fp16(k[i]);
                 v_slot[i] = fp32_to_fp16(v[i]);
@@ -3122,7 +3047,7 @@ std::vector<float> MoETransformerEngine::forward_token(
             float* scores = tls_scores.data();
 
             for (uint32_t t = t_start_win; t <= pos; ++t) {
-                const uint16_t* k_t = slot.k_cache[kv_layer].data() + static_cast<size_t>(t) * max_kv_dim + kvh * head_dim;
+                const uint16_t* k_t = slot.key(kv_layer, t) + kvh * head_dim;
                 float dot = 0.0f;
                 for (uint32_t d = 0; d < head_dim; ++d) {
                     dot += q_head[d] * fp16_to_fp32(k_t[d]);
@@ -3142,7 +3067,7 @@ std::vector<float> MoETransformerEngine::forward_token(
 
             float* out_head = attn_out.data() + h * head_dim;
             for (uint32_t t = t_start_win; t <= pos; ++t) {
-                const uint16_t* v_t = slot.v_cache[kv_layer].data() + static_cast<size_t>(t) * max_kv_dim + kvh * head_dim;
+                const uint16_t* v_t = slot.value(kv_layer, t) + kvh * head_dim;
                 const float a = scores[t - t_start_win];
                 for (uint32_t d = 0; d < head_dim; ++d) {
                     out_head[d] += a * fp16_to_fp32(v_t[d]);
@@ -3183,7 +3108,7 @@ std::vector<float> MoETransformerEngine::forward_token(
 
         // PILOT Lookahead Prefetch: While we are about to execute Layer L's SwiGLU matmuls,
         // predict Layer L+1's top experts and dispatch asynchronous NVMe reads now!
-        std::unordered_map<uint32_t, std::future<StreamedExpertWeights>> next_layer_futures;
+        std::unique_ptr<ExpertPrefetchBatch> next_layer_reads;
         if (l + 1 < hp_.n_layers && layers_[l + 1].router_gate) {
             const LayerDenseWeights& next_lw = layers_[l + 1];
             std::vector<float> next_logits(hp_.n_experts, 0.0f);
@@ -3205,8 +3130,10 @@ std::vector<float> MoETransformerEngine::forward_token(
                 uint32_t cand_e = idx_order[k_idx];
                 if (!tier_mgr_.is_resident(l + 1, cand_e) && cand_e < next_lw.expert_slices.size() &&
                     !next_lw.expert_slices[cand_e].gate_mapped_ptr) {
-                    next_layer_futures[cand_e] = io_engine_.prefetch_expert_async(
-                        l + 1, cand_e, next_lw.expert_slices[cand_e]
+                    if (!next_layer_reads) next_layer_reads = std::make_unique<ExpertPrefetchBatch>(cancellation);
+                    auto& pending = next_layer_reads->futures[cand_e];
+                    pending = io_engine_.prefetch_expert_async(
+                        l + 1, cand_e, next_lw.expert_slices[cand_e], next_layer_reads->token()
                     );
                 }
             }
@@ -3216,6 +3143,7 @@ std::vector<float> MoETransformerEngine::forward_token(
         std::fill(moe_accum.begin(), moe_accum.end(), 0.0f);
 
         for (const auto& sel : selected) {
+            throw_if_cancelled(cancellation);
             if (sel.was_cache_routed) step_routed++;
             const uint32_t e = sel.expert_idx;
             // 2-matrix GELU MLP (Phi-3): down(GELU(up(x))). No gate
@@ -3267,7 +3195,7 @@ std::vector<float> MoETransformerEngine::forward_token(
                 w_down_ptr = !cached->weight_down.empty() ? cached->weight_down.data() : lw.expert_slices[e].down_mapped_ptr;
             } else if (e < lw.expert_slices.size()) {
                 const auto& slice = lw.expert_slices[e];
-                if (slice.gate_mapped_ptr && slice.up_mapped_ptr && slice.down_mapped_ptr && prefetched_futures.find(e) == prefetched_futures.end()) {
+                if (slice.gate_mapped_ptr && slice.up_mapped_ptr && slice.down_mapped_ptr && (!prefetched || prefetched->futures.find(e) == prefetched->futures.end())) {
                     // Zero-copy mmap fast path: admit lightweight cache entry without duplicating multi-MB weight buffers
                     step_hits++;
                     tier_mgr_.admit_expert(l, e, {}, {}, {});
@@ -3277,12 +3205,15 @@ std::vector<float> MoETransformerEngine::forward_token(
                 } else {
                     step_reads++;
                     double tio0 = now_ms();
-                    auto fit = prefetched_futures.find(e);
-                    if (fit != prefetched_futures.end()) {
-                        scratch = fit->second.get();
+                    if (prefetched && prefetched->futures.find(e) != prefetched->futures.end()) {
+                        scratch = prefetched->futures.at(e).get();
+                        if (scratch.status == IOReadStatus::QueueFull)
+                            scratch = io_engine_.read_expert_sync(l, e, slice, cancellation);
                     } else {
-                        scratch = io_engine_.read_expert_sync(l, e, slice);
+                        scratch = io_engine_.read_expert_sync(l, e, slice, cancellation);
                     }
+                    if (scratch.status == IOReadStatus::Cancelled) throw InferenceCancelled();
+                    throw_if_cancelled(cancellation);
                     io_wait_ms += (now_ms() - tio0);
 
                     // A short/failed disk read must not be admitted as
@@ -3291,7 +3222,7 @@ std::vector<float> MoETransformerEngine::forward_token(
                     // completion and returns false on EOF/error); the size
                     // check is kept as a second line of defense. A failed
                     // read falls back to the slice's mmap pointer (or the
-                    // expert is skipped when there is none). Admitting a
+                    // request fails when there is none). Admitting a
                     // short buffer would poison the cache — the
                     // admitted-entry path below takes .data() without an
                     // .empty() check.
@@ -3323,6 +3254,8 @@ std::vector<float> MoETransformerEngine::forward_token(
                 }
             }
 
+            if (!w_gate_ptr || !w_up_ptr || !w_down_ptr)
+                throw InferenceLimitError(503, "expert_read_failed", "Required expert weights are unavailable.");
             if (w_gate_ptr && w_up_ptr && w_down_ptr) {
                 double t_exp = now_ms();
                 matmul_swiglu_quant_f32(
@@ -3393,9 +3326,11 @@ std::vector<float> MoETransformerEngine::forward_token(
             for (uint32_t i = 0; i < dim; ++i) x[i] *= sc;
         }
 
-        prefetched_futures = std::move(next_layer_futures);
+        prefetched = std::move(next_layer_reads);
     }
 
+    prefetched.reset();
+    throw_if_cancelled(cancellation);
     slot.seq_pos++;
 
     // 8. Final RMSNorm & LM Head Logit Projection (skipped for intermediate prefill tokens)
@@ -3453,6 +3388,8 @@ std::vector<float> MoETransformerEngine::forward_token(
         }
     }
 
+    throw_if_cancelled(cancellation);
+    token_step.committed = true;
     return logits;
 }
 
@@ -3542,9 +3479,10 @@ uint32_t MoETransformerEngine::sample_next_token(
     // 1. Repetition Penalty over recent history
     if (safe.repetition_penalty != 1.0f && !history.empty()) {
         size_t start = (history.size() > 64) ? (history.size() - 64) : 0;
-        for (size_t i = start; i < history.size(); ++i) {
-            uint32_t tid = history[i];
-            if (tid == 220 || tid == 198 || tid == 0) continue; // skip space, newline, unk
+        std::vector<uint32_t> recent(history.begin() + start, history.end());
+        std::sort(recent.begin(), recent.end());
+        recent.erase(std::unique(recent.begin(), recent.end()), recent.end());
+        for (uint32_t tid : recent) {
             if (tid < vocab_sz) {
                 if (adj[tid] > 0.0f) adj[tid] /= safe.repetition_penalty;
                 else adj[tid] *= safe.repetition_penalty;
@@ -3625,8 +3563,10 @@ std::vector<uint32_t> MoETransformerEngine::verify_speculative_batch(
     uint32_t slot_id,
     const std::vector<uint32_t>& draft_tokens,
     const SamplerConfig& sampler_cfg,
-    ProfileSample* out_profile
+    ProfileSample* out_profile,
+    std::stop_token cancellation
 ) {
+    throw_if_cancelled(cancellation);
     std::vector<uint32_t> accepted;
     if (draft_tokens.empty()) return accepted;
     // Workstream C: reject invalid inputs instead of verifying garbage.
@@ -3649,7 +3589,7 @@ std::vector<uint32_t> MoETransformerEngine::verify_speculative_batch(
 
     uint32_t base_seq_pos = 0;
     {
-        std::lock_guard<std::mutex> lk(engine_mtx_);
+        auto lk = lock_for_inference(engine_mtx_, cancellation);
         base_seq_pos = get_or_create_slot(slot_id).seq_pos;
     }
 
@@ -3657,7 +3597,7 @@ std::vector<uint32_t> MoETransformerEngine::verify_speculative_batch(
     for (size_t i = 0; i < draft_tokens.size(); ++i) {
         uint32_t draft_id = draft_tokens[i];
         ProfileSample prof{};
-        auto logits = forward_token(draft_id, slot_id, &prof);
+        auto logits = forward_token(draft_id, slot_id, &prof, true, nullptr, cancellation);
         if (logits.empty()) {
             // Out-of-vocab draft token (or another forward failure):
             // do not accept the draft, stop verification here.
@@ -3669,7 +3609,7 @@ std::vector<uint32_t> MoETransformerEngine::verify_speculative_batch(
 
         std::vector<uint32_t> hist;
         {
-            std::lock_guard<std::mutex> lk(engine_mtx_);
+            auto lk = lock_for_inference(engine_mtx_, cancellation);
             hist = get_or_create_slot(slot_id).token_history;
         }
         uint32_t target_next = sample_next_token(logits, hist, sampler_cfg);
@@ -3697,13 +3637,20 @@ void MoETransformerEngine::generate_stream(
     bool enable_speculative,
     uint32_t draft_count,
     GenerationControl control,
-    GenerationStats* stats
+    GenerationStats* stats,
+    std::stop_token cancellation
 ) {
+    auto keep_running = [&](const char* phase, uint32_t completed, uint32_t total) {
+        throw_if_cancelled(cancellation);
+        const bool keep = !control || control(phase, completed, total);
+        throw_if_cancelled(cancellation);
+        return keep;
+    };
     const bool capture_generated_token_ids = stats != nullptr;
     GenerationStats local_stats;
     if (!stats) stats = &local_stats;
     *stats = {};
-    if (control && !control("prefill", 0, 0)) return;
+    if (!keep_running("prefill", 0, 0)) return;
     const double prefill_start = now_ms();
     // Workstream C: reject invalid inputs up front — a bad slot used to
     // allocate an unbounded KV cache, a NaN temperature used to produce
@@ -3748,9 +3695,10 @@ void MoETransformerEngine::generate_stream(
     // is deterministic, seed 0 draws fresh entropy.
     reseed_sampler_for_generation(sampler_cfg.seed);
 
+    auto cache_lease = reserve_generation(prompt, max_new_tokens, slot_id, enable_context_compaction, continue_assistant, cancellation);
     bool has_existing_context = false;
     {
-        std::lock_guard<std::mutex> lk(engine_mtx_);
+        auto lk = lock_for_inference(engine_mtx_, cancellation);
         has_existing_context = (get_or_create_slot(slot_id).seq_pos > 0);
     }
 
@@ -3759,25 +3707,12 @@ void MoETransformerEngine::generate_stream(
         // GGUF tokenizer.chat_template wins, else a per-arch fallback.
         // Raw prompts become one user turn; already-templated prompts
         // pass through unchanged. No default system prompt is injected.
-        std::string prompt_to_encode = wrap_raw_prompt_for_chat(
-            prompt, hp_.arch, tokenizer_.chat_template(), tokenizer_);
-
-        bool add_bos = should_add_bos(hp_.arch, tokenizer_);
-        if (add_bos && tokenizer_.bos_id() < tokenizer_.vocab_size()) {
-            // The rendered template may already start with the BOS token
-            // text (e.g. Llama3 {{ bos_token }}); do not emit it twice.
-            const std::string& bos_text = tokenizer_.vocab()[tokenizer_.bos_id()];
-            if (!bos_text.empty() && prompt_to_encode.rfind(bos_text, 0) == 0) add_bos = false;
-        }
-        std::vector<uint32_t> prompt_tokens = tokenizer_.encode(prompt_to_encode, add_bos);
-        if (prompt_tokens.empty()) {
-            prompt_tokens.push_back(tokenizer_.bos_id());
-        }
+        std::vector<uint32_t> prompt_tokens = encode_generation_prompt(prompt);
 
         // Reuse Longest Common Prefix (LCP) from existing KV cache in this slot
         size_t lcp = 0;
         {
-            std::lock_guard<std::mutex> lk(engine_mtx_);
+            auto lk = lock_for_inference(engine_mtx_, cancellation);
             auto& slot = get_or_create_slot(slot_id);
             if (slot.compactions == 0 && slot.seq_pos == slot.token_history.size()) {
                 while (lcp < slot.seq_pos &&
@@ -3798,9 +3733,9 @@ void MoETransformerEngine::generate_stream(
         stats->reused_tokens = static_cast<uint32_t>(lcp);
         // Prefill remaining prompt tokens through real forward pass (only compute LM head logits on final prompt token)
         for (size_t i = lcp; i < prompt_tokens.size(); ++i) {
-            if (control && !control("prefill", static_cast<uint32_t>(i), stats->prompt_tokens)) return;
+            if (!keep_running("prefill", static_cast<uint32_t>(i), stats->prompt_tokens)) return;
             const bool is_last = (i + 1 == prompt_tokens.size());
-            logits = forward_token(prompt_tokens[i], slot_id, &last_prof, is_last);
+            logits = forward_token(prompt_tokens[i], slot_id, &last_prof, is_last, nullptr, cancellation);
             stats->prefill_matmul_ms += last_prof.matmul_ms;
             stats->prefill_attention_ms += last_prof.attention_ms;
             stats->prefill_head_ms += last_prof.lm_head_ms;
@@ -3809,11 +3744,11 @@ void MoETransformerEngine::generate_stream(
         // Continue assistant: use last known token in history for forward step
         uint32_t last_token = tokenizer_.bos_id();
         {
-            std::lock_guard<std::mutex> lk(engine_mtx_);
+            auto lk = lock_for_inference(engine_mtx_, cancellation);
             const auto& hist = get_or_create_slot(slot_id).token_history;
             if (!hist.empty()) last_token = hist.back();
         }
-        logits = forward_token(last_token, slot_id, &last_prof);
+        logits = forward_token(last_token, slot_id, &last_prof, true, nullptr, cancellation);
     }
 
     if (logits.empty()) {
@@ -3827,7 +3762,7 @@ void MoETransformerEngine::generate_stream(
     stats->prefill_ms = now_ms() - prefill_start;
     const double decode_start = now_ms();
     auto decode_forward = [&](uint32_t id) {
-        auto result = forward_token(id, slot_id, &last_prof);
+        auto result = forward_token(id, slot_id, &last_prof, true, nullptr, cancellation);
         stats->decode_matmul_ms += last_prof.matmul_ms;
         stats->decode_attention_ms += last_prof.attention_ms;
         stats->decode_head_ms += last_prof.lm_head_ms;
@@ -3837,23 +3772,18 @@ void MoETransformerEngine::generate_stream(
     bool in_thinking = false;
 
     for (uint32_t step = 0; step < max_new_tokens; ++step) {
-        if (control && !control("decode", step, max_new_tokens)) { cancelled = true; break; }
+        if (!keep_running("decode", step, max_new_tokens)) { cancelled = true; break; }
         if (enable_context_compaction) {
-            std::lock_guard<std::mutex> lk(engine_mtx_);
+            auto lk = lock_for_inference(engine_mtx_, cancellation);
             auto& slot = get_or_create_slot(slot_id);
-            // Compact against the KV-cache capacity, not max_seq_len:
-            // the capacity is what the slots actually allocate (RAM
-            // guard can halve it far below max_seq_len), and passing
-            // max_seq_len/2 as keep_recent used to underflow inside
-            // compact() when the capacity was smaller.
-            if (slot.seq_pos + 16 >= hp_.kv_cache_capacity) {
-                slot.compact(hp_, hp_.kv_cache_capacity / 2);
+            if (slot.seq_pos + 16 >= context_limit_locked()) {
+                slot.compact(hp_, context_limit_locked() / 2);
             }
         }
 
         std::vector<uint32_t> hist;
         {
-            std::lock_guard<std::mutex> lk(engine_mtx_);
+            auto lk = lock_for_inference(engine_mtx_, cancellation);
             hist = get_or_create_slot(slot_id).token_history;
         }
 
@@ -3865,6 +3795,7 @@ void MoETransformerEngine::generate_stream(
 
         uint32_t next_id = sample_next_token(logits, hist, sampler_cfg);
         if (is_stop_token(next_id)) {
+            ++stats->stop_tokens;
             break;
         }
         ++stats->generated_tokens;
@@ -3912,7 +3843,7 @@ void MoETransformerEngine::generate_stream(
 
             std::vector<uint32_t> cur_hist;
             {
-                std::lock_guard<std::mutex> lk(engine_mtx_);
+                auto lk = lock_for_inference(engine_mtx_, cancellation);
                 cur_hist = get_or_create_slot(slot_id).token_history;
             }
 
@@ -3931,7 +3862,7 @@ void MoETransformerEngine::generate_stream(
 
             if (!drafts.empty()) {
                 for (size_t d = 0; d < drafts.size() && (step + 1 < max_new_tokens); ++d) {
-                    if (control && !control("decode", step, max_new_tokens)) { cancelled = true; step = max_new_tokens; break; }
+                    if (!keep_running("decode", step, max_new_tokens)) { cancelled = true; step = max_new_tokens; break; }
                     uint32_t target_tok = sample_next_token(logits, cur_hist, sampler_cfg);
                     if (target_tok != drafts[d]) {
                         // Draft rejected: stop speculative run cleanly without corrupting KV cache
@@ -3968,26 +3899,30 @@ void MoETransformerEngine::generate_stream(
     if (!cancelled && !tail.empty()) {
         on_token(tail, in_thinking, 0, last_prof);
     }
+    throw_if_cancelled(cancellation);
 }
 
 std::vector<SystemOneOptionScore> MoETransformerEngine::evaluate_system_one(
     const std::string& document,
     const std::string& query,
     const std::vector<std::string>& options,
-    ProfileSample* out_profile
+    ProfileSample* out_profile,
+    std::stop_token cancellation
 ) {
+    auto operation_lock = lock_for_inference(decision_mutex_, cancellation);
     // Use isolated scratch slot 9999 for zero-token-generation decision evaluation
     const uint32_t sys1_slot = 9999;
-    reset_slot(sys1_slot);
 
     std::string combined = document + "\n" + query + "\n";
     std::vector<uint32_t> tokens = tokenizer_.encode(combined, true);
     if (tokens.empty()) tokens.push_back(tokenizer_.bos_id());
+    auto cache_lease = reserve_cache(sys1_slot, static_cast<uint32_t>(tokens.size()), cancellation);
+    reset_slot(sys1_slot, cancellation);
 
     std::vector<float> logits;
     for (size_t i = 0; i < tokens.size(); ++i) {
         const bool is_last = (i + 1 == tokens.size());
-        logits = forward_token(tokens[i], sys1_slot, out_profile, is_last);
+        logits = forward_token(tokens[i], sys1_slot, out_profile, is_last, nullptr, cancellation);
     }
 
     std::vector<SystemOneOptionScore> results;
@@ -4021,20 +3956,23 @@ std::vector<SystemOneOptionScore> MoETransformerEngine::evaluate_system_one(
         return a.probability > b.probability;
     });
 
+    throw_if_cancelled(cancellation);
     return results;
 }
 
-std::vector<float> MoETransformerEngine::compute_embeddings(const std::string& text) {
+std::vector<float> MoETransformerEngine::compute_embeddings(const std::string& text, std::stop_token cancellation) {
+    auto operation_lock = lock_for_inference(embedding_mutex_, cancellation);
     const uint32_t emb_slot = 9998;
-    reset_slot(emb_slot);
 
     std::vector<uint32_t> tokens = tokenizer_.encode(text, true);
     if (tokens.empty()) tokens.push_back(tokenizer_.bos_id());
+    auto cache_lease = reserve_cache(emb_slot, static_cast<uint32_t>(tokens.size()), cancellation);
+    reset_slot(emb_slot, cancellation);
 
     std::vector<float> pooled(hp_.dim, 0.0f);
     std::vector<float> hidden;
     for (uint32_t tid : tokens) {
-        forward_token(tid, emb_slot, nullptr, false, &hidden);
+        forward_token(tid, emb_slot, nullptr, false, &hidden, cancellation);
         for (uint32_t d = 0; d < hp_.dim && d < hidden.size(); ++d) {
             pooled[d] += hidden[d];
         }
@@ -4049,8 +3987,8 @@ std::vector<float> MoETransformerEngine::compute_embeddings(const std::string& t
     const float inv_norm = (norm_sq > 1e-12f) ? (1.0f / std::sqrt(norm_sq)) : 1.0f;
     for (float& v : pooled) v *= inv_norm;
 
+    throw_if_cancelled(cancellation);
     return pooled;
 }
 
 } // namespace moe
-

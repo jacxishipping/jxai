@@ -1,4 +1,6 @@
 #include "model_pull.h"
+#include "sha256.h"
+#include "file_utils.h"
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -15,7 +17,9 @@
 #include <vector>
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #include <wininet.h>
 #include <winsock2.h>
@@ -682,7 +686,7 @@ bool curl_download(const std::string& url, const fs::path& dest, uint64_t expect
                    const std::string& expected_sha256,
                    bool show_progress, PullProgressCallback on_progress, std::string& err_msg) {
     if (expected_size > kMaxDownloadBytes) {
-        err_msg = "Refusing to download " + dest.string() + ": expected size " +
+        err_msg = "Refusing to download " + path_utf8(dest) + ": expected size " +
                   std::to_string(expected_size) + " bytes exceeds the " +
                   std::to_string(kMaxDownloadBytes) + "-byte limit";
         return false;
@@ -696,24 +700,24 @@ bool curl_download(const std::string& url, const fs::path& dest, uint64_t expect
     // A promoted file that is already complete is skipped. A partial
     // promoted file from an older version (which downloaded straight to
     // <dest>) is moved to the .part path so the resume below picks it up.
-    if (fs::exists(dest, ec) && !ec) {
-        uint64_t have = fs::file_size(dest, ec);
+    if (fs::exists(utf8_path(dest), ec) && !ec) {
+        uint64_t have = fs::file_size(utf8_path(dest), ec);
         if (!ec && expected_size > 0 && have == expected_size) {
-            std::cout << "[PULL] Already present and complete, skipping download: " << dest.string() << "\n";
+            std::cout << "[PULL] Already present and complete, skipping download: " << path_utf8(dest) << "\n";
             if (on_progress) on_progress(have, expected_size, 0.0, 0.0);
             return true;
         }
         if (!ec && expected_size > 0 && have > expected_size) {
             err_msg = "Existing file is larger than expected (" + std::to_string(have) +
-                      " > " + std::to_string(expected_size) + " bytes): " + dest.string() +
+                      " > " + std::to_string(expected_size) + " bytes): " + path_utf8(dest) +
                       " — delete it and retry";
             return false;
         }
-        if (!ec && have > 0 && !fs::exists(tmp_path, ec)) {
-            std::cout << "[PULL] Moving partial promoted file to resume state: " << dest.string() << "\n";
-            fs::rename(dest, tmp_path, ec);
+        if (!ec && have > 0 && !fs::exists(utf8_path(tmp_path), ec)) {
+            std::cout << "[PULL] Moving partial promoted file to resume state: " << path_utf8(dest) << "\n";
+            fs::rename(utf8_path(dest), utf8_path(tmp_path), ec);
             if (ec) {
-                err_msg = "Cannot move partial file to resume state: " + dest.string();
+                err_msg = "Cannot move partial file to resume state: " + path_utf8(dest);
                 return false;
             }
         }
@@ -724,26 +728,26 @@ bool curl_download(const std::string& url, const fs::path& dest, uint64_t expect
         uint64_t remote = 0;
         if (http_content_length(url, remote)) {
             expected_size = remote;
-            if (fs::exists(tmp_path, ec) && !ec) {
-                uint64_t have = fs::file_size(tmp_path, ec);
+            if (fs::exists(utf8_path(tmp_path), ec) && !ec) {
+                uint64_t have = fs::file_size(utf8_path(tmp_path), ec);
                 if (!ec && have > 0 && have == remote) {
                     // Already complete: validate and promote, do not download.
-                    if (!validate_model_file(tmp_path, tmp_path.filename().string(), err_msg)) {
-                        fs::remove(tmp_path, ec);
+                    if (!validate_model_file(tmp_path, path_utf8(tmp_path.filename()), err_msg)) {
+                        fs::remove(utf8_path(tmp_path), ec);
                         return false;
                     }
-                    fs::rename(tmp_path, dest, ec);
+                    fs::rename(utf8_path(tmp_path), utf8_path(dest), ec);
                     if (ec) {
-                        err_msg = "Could not promote downloaded file to " + dest.string();
+                        err_msg = "Could not promote downloaded file to " + path_utf8(dest);
                         return false;
                     }
-                    std::cout << "[PULL] Already present and complete, skipping download: " << dest.string() << "\n";
+                    std::cout << "[PULL] Already present and complete, skipping download: " << path_utf8(dest) << "\n";
                     if (on_progress) on_progress(have, remote, 0.0, 0.0);
                     return true;
                 }
                 if (!ec && have > remote) {
                     err_msg = "Existing file is larger than the remote file (" + std::to_string(have) +
-                              " > " + std::to_string(remote) + " bytes): " + dest.string() +
+                              " > " + std::to_string(remote) + " bytes): " + path_utf8(dest) +
                               " — delete it and retry";
                     return false;
                 }
@@ -752,17 +756,17 @@ bool curl_download(const std::string& url, const fs::path& dest, uint64_t expect
     }
     {
         uint64_t have = 0;
-        if (fs::exists(tmp_path, ec) && !ec) have = fs::file_size(tmp_path, ec);
+        if (fs::exists(utf8_path(tmp_path), ec) && !ec) have = fs::file_size(utf8_path(tmp_path), ec);
         if (!ec && have > 0 && expected_size > 0) {
             std::cout << "[PULL] Resuming partial download (" << have << " / " << expected_size
-                      << " bytes): " << dest.string() << "\n";
+                      << " bytes): " << path_utf8(dest) << "\n";
         }
     }
 
     fs::path headers_path = tmp_path;
     headers_path += ".headers";
-    std::vector<std::string> args = {"curl", "-L", "--fail", "-C", "-", "-o", tmp_path.string(),
-                                     "-D", headers_path.string(),
+    std::vector<std::string> args = {"curl", "-L", "--fail", "-C", "-", "-o", path_utf8(tmp_path),
+                                     "-D", path_utf8(headers_path),
                                      "--connect-timeout", "15",
                                      "--speed-limit", "1024", "--speed-time", "60",
                                      "--max-redirs", "5",
@@ -808,21 +812,21 @@ bool curl_download(const std::string& url, const fs::path& dest, uint64_t expect
             // the original URL, which was already checked above.
         } else if (!effective_download_url_is_safe(effective_url, err_msg)) {
             err_msg = "Download redirected to an unsafe URL (" + effective_url + "): " + err_msg;
-            fs::remove(tmp_path, ec);
-            fs::remove(headers_path, ec);
+            fs::remove(utf8_path(tmp_path), ec);
+            fs::remove(utf8_path(headers_path), ec);
             return false;
         }
     }
-    if (!fs::exists(tmp_path, ec) || ec || fs::file_size(tmp_path, ec) == 0) {
-        err_msg = "Downloaded file does not exist or is empty: " + dest.string();
+    if (!fs::exists(utf8_path(tmp_path), ec) || ec || fs::file_size(utf8_path(tmp_path), ec) == 0) {
+        err_msg = "Downloaded file does not exist or is empty: " + path_utf8(dest);
         return false;
     }
-    uint64_t downloaded = fs::file_size(tmp_path, ec);
+    uint64_t downloaded = fs::file_size(utf8_path(tmp_path), ec);
 
     // Size check against the Content-Length the server reported.
     uint64_t content_length = 0;
     {
-        std::ifstream hf(headers_path);
+        std::ifstream hf(utf8_path(headers_path));
         std::string line, last_cl;
         while (std::getline(hf, line)) {
             std::string low = to_lower(line);
@@ -832,10 +836,10 @@ bool curl_download(const std::string& url, const fs::path& dest, uint64_t expect
             try { content_length = std::stoull(last_cl); } catch (...) {}
         }
     }
-    fs::remove(headers_path, ec);
+    fs::remove(utf8_path(headers_path), ec);
     uint64_t expected = (expected_size > 0) ? expected_size : content_length;
     if (expected > 0 && downloaded != expected) {
-        err_msg = "Size mismatch for " + dest.string() + ": downloaded " +
+        err_msg = "Size mismatch for " + path_utf8(dest) + ": downloaded " +
                   std::to_string(downloaded) + " bytes, expected " + std::to_string(expected) +
                   " bytes — download incomplete, retry to resume";
         return false;
@@ -845,28 +849,28 @@ bool curl_download(const std::string& url, const fs::path& dest, uint64_t expect
     // only (see pull_model_from_hub's success message).
     if (!expected_sha256.empty()) {
         std::string actual;
-        if (!sha256_file_hex(tmp_path.string(), actual)) {
-            err_msg = "Could not hash downloaded file for integrity check: " + dest.string();
-            fs::remove(tmp_path, ec);
+        if (!sha256_file_hex(path_utf8(tmp_path), actual)) {
+            err_msg = "Could not hash downloaded file for integrity check: " + path_utf8(dest);
+            fs::remove(utf8_path(tmp_path), ec);
             return false;
         }
         if (to_lower(actual) != to_lower(expected_sha256)) {
-            err_msg = "SHA-256 mismatch for " + dest.string() + ": expected " + expected_sha256 +
+            err_msg = "SHA-256 mismatch for " + path_utf8(dest) + ": expected " + expected_sha256 +
                       ", got " + actual + " — download corrupt or tampered, deleting file";
-            fs::remove(tmp_path, ec);
+            fs::remove(utf8_path(tmp_path), ec);
             return false;
         }
-        std::cout << "[PULL] Integrity verified (SHA-256): " << dest.string() << "\n";
+        std::cout << "[PULL] Integrity verified (SHA-256): " << path_utf8(dest) << "\n";
     }
-    if (!validate_model_file(tmp_path, tmp_path.filename().string(), err_msg)) {
-        fs::remove(tmp_path, ec);
+    if (!validate_model_file(tmp_path, path_utf8(tmp_path.filename()), err_msg)) {
+        fs::remove(utf8_path(tmp_path), ec);
         return false;
     }
     // Atomic promotion: only a fully verified file ever appears at <dest>.
-    fs::rename(tmp_path, dest, ec);
+    fs::rename(utf8_path(tmp_path), utf8_path(dest), ec);
     if (ec) {
-        err_msg = "Could not promote downloaded file to " + dest.string();
-        fs::remove(tmp_path, ec);
+        err_msg = "Could not promote downloaded file to " + path_utf8(dest);
+        fs::remove(utf8_path(tmp_path), ec);
         return false;
     }
     if (on_progress) on_progress(downloaded, expected, 0.0, 0.0);
@@ -927,12 +931,12 @@ bool hf_api_get(const std::string& url, std::string& body, int& http_code, std::
 bool validate_sibling_file(const fs::path& dest, const std::string& sibling,
                            std::string& reason) {
     std::error_code ec;
-    uint64_t size = fs::file_size(dest, ec);
+    uint64_t size = fs::file_size(utf8_path(dest), ec);
     if (ec || size <= 100) {
         reason = "file is missing or suspiciously small (" + std::to_string(size) + " bytes)";
         return false;
     }
-    std::ifstream in(dest, std::ios::binary);
+    std::ifstream in(utf8_path(dest), std::ios::binary);
     if (!in) {
         reason = "cannot open downloaded file for validation";
         return false;
@@ -965,9 +969,9 @@ bool validate_sibling_file(const fs::path& dest, const std::string& sibling,
 // Returns true on success or on genuinely-absent (best-effort) siblings.
 bool fetch_safetensors_sibling(const std::string& base_url, const std::string& sibling,
                                const fs::path& dest_dir, std::string& err_msg) {
-    fs::path dest = dest_dir / sibling;
+    fs::path dest = dest_dir / utf8_path(sibling);
     std::error_code ec;
-    if (fs::exists(dest, ec) && !ec) return true; // never clobber an existing file
+    if (fs::exists(utf8_path(dest), ec) && !ec) return true; // never clobber an existing file
     std::string url = base_url + "/" + sibling;
     std::string err;
 #ifdef _WIN32
@@ -983,28 +987,28 @@ bool fetch_safetensors_sibling(const std::string& base_url, const std::string& s
                 std::cout << "[PULL] NOTE: sibling '" << sibling << "' not available (" << err << ") — "
                           << "the engine will load the SafeTensors file without a config.json "
                           << "(architecture defaults apply).\n";
-                fs::remove(dest, ec); // drop any partial file curl left behind
+                fs::remove(utf8_path(dest), ec); // drop any partial file curl left behind
                 return true;
             }
             err_msg = "Sibling '" + sibling + "' failed validation on first download and the retry download failed (" + err + ")";
             std::cerr << "[PULL] ERROR: " << err_msg << "\n";
-            fs::remove(dest, ec);
+            fs::remove(utf8_path(dest), ec);
             return false;
         }
         std::string reason;
         if (validate_sibling_file(dest, sibling, reason)) {
-            std::cout << "[PULL] Fetched sibling file: " << dest.string() << "\n";
+            std::cout << "[PULL] Fetched sibling file: " << path_utf8(dest) << "\n";
             return true;
         }
         // Bytes came back but they are not a real sibling file (proxy stub,
         // empty file, HTML error page). Delete and retry once.
         std::cerr << "[PULL] WARNING: downloaded sibling '" << sibling << "' failed validation ("
                   << reason << ") — retrying once.\n";
-        fs::remove(dest, ec);
+        fs::remove(utf8_path(dest), ec);
     }
     err_msg = "Sibling '" + sibling + "' downloaded but failed validation twice (proxy stub / empty file / HTML error page?) — refusing to continue with a corrupt sibling. Check your proxy and retry the pull.";
     std::cerr << "[PULL] ERROR: " << err_msg << "\n";
-    fs::remove(dest, ec);
+    fs::remove(utf8_path(dest), ec);
     return false;
 #endif
 }
@@ -1014,92 +1018,7 @@ bool fetch_safetensors_sibling(const std::string& base_url, const std::string& s
 // every platform without an external tool. Verified against the standard
 // test vectors in the unit tests (see run_verification_tests, section 11).
 // ---------------------------------------------------------------------------
-class Sha256 {
-public:
-    Sha256() { reset(); }
-    void reset() {
-        h_[0] = 0x6a09e667; h_[1] = 0xbb67ae85; h_[2] = 0x3c6ef372; h_[3] = 0xa54ff53a;
-        h_[4] = 0x510e527f; h_[5] = 0x9b05688c; h_[6] = 0x1f83d9ab; h_[7] = 0x5be0cd19;
-        total_len_ = 0;
-        buf_len_ = 0;
-    }
-    void update(const uint8_t* data, size_t len) {
-        total_len_ += len;
-        while (len > 0) {
-            size_t take = (std::min)(len, sizeof(buf_) - buf_len_);
-            std::memcpy(buf_ + buf_len_, data, take);
-            buf_len_ += take;
-            data += take;
-            len -= take;
-            if (buf_len_ == sizeof(buf_)) {
-                compress(buf_);
-                buf_len_ = 0;
-            }
-        }
-    }
-    void finish(uint8_t out[32]) {
-        const uint64_t bits = total_len_ * 8; // captured before padding
-        const uint8_t pad = 0x80;
-        update(&pad, 1);
-        const uint8_t zero = 0;
-        while (buf_len_ != 56) update(&zero, 1);
-        uint8_t len_bytes[8];
-        for (int k = 0; k < 8; ++k) {
-            len_bytes[k] = static_cast<uint8_t>((bits >> (56 - 8 * k)) & 0xFF);
-        }
-        update(len_bytes, 8);
-        for (int k = 0; k < 8; ++k) {
-            out[4 * k] = static_cast<uint8_t>((h_[k] >> 24) & 0xFF);
-            out[4 * k + 1] = static_cast<uint8_t>((h_[k] >> 16) & 0xFF);
-            out[4 * k + 2] = static_cast<uint8_t>((h_[k] >> 8) & 0xFF);
-            out[4 * k + 3] = static_cast<uint8_t>(h_[k] & 0xFF);
-        }
-    }
 
-private:
-    static uint32_t rotr(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
-    void compress(const uint8_t* block) {
-        static const uint32_t K[64] = {
-            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-            0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-            0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-            0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-            0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-            0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-            0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-        };
-        uint32_t w[64];
-        for (int t = 0; t < 16; ++t) {
-            w[t] = (static_cast<uint32_t>(block[4 * t]) << 24) |
-                   (static_cast<uint32_t>(block[4 * t + 1]) << 16) |
-                   (static_cast<uint32_t>(block[4 * t + 2]) << 8) |
-                   static_cast<uint32_t>(block[4 * t + 3]);
-        }
-        for (int t = 16; t < 64; ++t) {
-            uint32_t s0 = rotr(w[t - 15], 7) ^ rotr(w[t - 15], 18) ^ (w[t - 15] >> 3);
-            uint32_t s1 = rotr(w[t - 2], 17) ^ rotr(w[t - 2], 19) ^ (w[t - 2] >> 10);
-            w[t] = w[t - 16] + s0 + w[t - 7] + s1;
-        }
-        uint32_t a = h_[0], b = h_[1], c = h_[2], d = h_[3];
-        uint32_t e = h_[4], f = h_[5], g = h_[6], h = h_[7];
-        for (int t = 0; t < 64; ++t) {
-            uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-            uint32_t ch = (e & f) ^ (~e & g);
-            uint32_t t1 = h + S1 + ch + K[t] + w[t];
-            uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-            uint32_t t2 = S0 + maj;
-            h = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-        }
-        h_[0] += a; h_[1] += b; h_[2] += c; h_[3] += d;
-        h_[4] += e; h_[5] += f; h_[6] += g; h_[7] += h;
-    }
-    uint32_t h_[8];
-    uint8_t buf_[64];
-    size_t buf_len_ = 0;
-    uint64_t total_len_ = 0;
-};
 
 } // namespace
 
@@ -1211,7 +1130,7 @@ std::string sha256_hex(const uint8_t* data, size_t len) {
 }
 
 bool sha256_file_hex(const std::string& path, std::string& out_hex) {
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(utf8_path(path), std::ios::binary);
     if (!in) return false;
     Sha256 h;
     std::vector<uint8_t> buf(1 << 20);
@@ -1220,6 +1139,7 @@ bool sha256_file_hex(const std::string& path, std::string& out_hex) {
         std::streamsize n = in.gcount();
         if (n > 0) h.update(buf.data(), static_cast<size_t>(n));
     }
+    if (in.bad()) return false;
     uint8_t digest[32];
     h.finish(digest);
     static const char* kHex = "0123456789abcdef";
@@ -1341,14 +1261,14 @@ bool validate_safetensors_header(const std::string& header, uint64_t data_len,
 
 bool validate_model_file(const fs::path& path, const std::string& filename, std::string& err_msg) {
     std::error_code ec;
-    uint64_t fsize = fs::file_size(path, ec);
+    uint64_t fsize = fs::file_size(utf8_path(path), ec);
     if (ec) {
-        err_msg = "Cannot open downloaded file for validation: " + path.string();
+        err_msg = "Cannot open downloaded file for validation: " + path_utf8(path);
         return false;
     }
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(utf8_path(path), std::ios::binary);
     if (!in) {
-        err_msg = "Cannot open downloaded file for validation: " + path.string();
+        err_msg = "Cannot open downloaded file for validation: " + path_utf8(path);
         return false;
     }
     // GGUF integers are little-endian, matching the loader's assumption on
@@ -1369,20 +1289,20 @@ bool validate_model_file(const fs::path& path, const std::string& filename, std:
     if (ends_with_ci(filename, ".gguf")) {
         if (fsize < 24) {
             err_msg = "File too small to be a GGUF file (24-byte header required, got " +
-                      std::to_string(fsize) + " bytes): " + path.string();
+                      std::to_string(fsize) + " bytes): " + path_utf8(path);
             return false;
         }
         char hdr[24] = {0};
         in.read(hdr, 24);
         if (in.gcount() != 24 || std::memcmp(hdr, "GGUF", 4) != 0) {
-            err_msg = "File downloaded but failed GGUF magic validation: " + path.string() +
+            err_msg = "File downloaded but failed GGUF magic validation: " + path_utf8(path) +
                       " (not a GGUF file — check the repo/file name)";
             return false;
         }
         uint32_t version = u32le(hdr + 4);
         if (version != 2 && version != 3) {
             err_msg = "Unsupported GGUF version " + std::to_string(version) +
-                      " (expected 2 or 3): " + path.string();
+                      " (expected 2 or 3): " + path_utf8(path);
             return false;
         }
         uint64_t tensor_count = u64le(hdr + 8);
@@ -1390,7 +1310,7 @@ bool validate_model_file(const fs::path& path, const std::string& filename, std:
         if (tensor_count == 0 || tensor_count > 1000000 || metadata_count > 1000000) {
             err_msg = "GGUF header counts are implausible (tensor_count=" +
                       std::to_string(tensor_count) + ", metadata_count=" +
-                      std::to_string(metadata_count) + ") — corrupt file: " + path.string();
+                      std::to_string(metadata_count) + ") — corrupt file: " + path_utf8(path);
             return false;
         }
         return true;
@@ -1398,32 +1318,32 @@ bool validate_model_file(const fs::path& path, const std::string& filename, std:
     if (ends_with_ci(filename, ".safetensors")) {
         if (fsize < 8) {
             err_msg = "File too small to be a SafeTensors file (8-byte header length required): " +
-                      path.string();
+                      path_utf8(path);
             return false;
         }
         uint64_t header_len = 0;
         in.read(reinterpret_cast<char*>(&header_len), sizeof(header_len));
         if (in.gcount() != 8 || header_len == 0) {
-            err_msg = "File downloaded but failed SafeTensors header validation: " + path.string();
+            err_msg = "File downloaded but failed SafeTensors header validation: " + path_utf8(path);
             return false;
         }
         if (header_len > 64 * 1024 * 1024) {
             err_msg = "SafeTensors header length implausibly large (" +
-                      std::to_string(header_len) + " bytes): " + path.string();
+                      std::to_string(header_len) + " bytes): " + path_utf8(path);
             return false;
         }
         if (8 + header_len > fsize) {
-            err_msg = "File downloaded but SafeTensors header length exceeds file size: " + path.string();
+            err_msg = "File downloaded but SafeTensors header length exceeds file size: " + path_utf8(path);
             return false;
         }
         std::string header(static_cast<size_t>(header_len), '\0');
         in.read(header.data(), static_cast<std::streamsize>(header_len));
         if (in.gcount() != static_cast<std::streamsize>(header_len)) {
-            err_msg = "Short read on SafeTensors header: " + path.string();
+            err_msg = "Short read on SafeTensors header: " + path_utf8(path);
             return false;
         }
         if (!validate_safetensors_header(header, fsize - 8 - header_len, err_msg)) {
-            err_msg += ": " + path.string();
+            err_msg += ": " + path_utf8(path);
             return false;
         }
         return true;
@@ -1620,12 +1540,12 @@ bool pull_model_from_hub(
         }
     }
 
-    fs::path target_dir = out_dir.empty() ? "models" : out_dir;
+    fs::path target_dir = utf8_path(out_dir.empty() ? "models" : out_dir);
     {
         std::error_code ec;
-        fs::create_directories(target_dir, ec);
+        fs::create_directories(utf8_path(target_dir), ec);
         if (ec) {
-            err_msg = "Cannot create output directory: " + target_dir.string();
+            err_msg = "Cannot create output directory: " + path_utf8(target_dir);
             return false;
         }
     }
@@ -1635,13 +1555,13 @@ bool pull_model_from_hub(
     uint64_t required_bytes = 0;
     for (const auto& item : items) {
         if (item.size == 0) continue;
-        const fs::path destination = target_dir / item.filename;
+        const fs::path destination = target_dir / utf8_path(item.filename);
         std::error_code ec;
-        if (fs::exists(destination, ec) && !ec && fs::file_size(destination, ec) == item.size && !ec) continue;
+        if (fs::exists(utf8_path(destination), ec) && !ec && fs::file_size(utf8_path(destination), ec) == item.size && !ec) continue;
         fs::path partial = destination;
         partial += ".part";
         uint64_t existing = 0;
-        if (fs::exists(partial, ec) && !ec) existing = fs::file_size(partial, ec);
+        if (fs::exists(utf8_path(partial), ec) && !ec) existing = fs::file_size(utf8_path(partial), ec);
         if (ec) existing = 0;
         uint64_t remaining = item.size > existing ? item.size - existing : 0;
         if (remaining > std::numeric_limits<uint64_t>::max() - required_bytes) {
@@ -1652,12 +1572,12 @@ bool pull_model_from_hub(
     }
     if (required_bytes > 0) {
         std::error_code ec;
-        const auto space = fs::space(target_dir, ec);
+        const auto space = fs::space(utf8_path(target_dir), ec);
         if (!ec && space.available < required_bytes) {
             err_msg = "Insufficient disk space: download needs about " +
                 std::to_string(required_bytes / (1024 * 1024)) + " MiB, but only " +
                 std::to_string(space.available / (1024 * 1024)) + " MiB is available in " +
-                target_dir.string() + ".";
+                path_utf8(target_dir) + ".";
             return false;
         }
     }
@@ -1666,7 +1586,7 @@ bool pull_model_from_hub(
               << "\033[1;36m  MoE GGUF MODEL HUB STREAM DOWNLOADER\033[0m\n";
     for (const auto& it : items) {
         std::cout << "  Source URL:    \033[1;37m" << it.url << "\033[0m\n"
-                  << "  Destination:   \033[1;32m" << (target_dir / it.filename).string() << "\033[0m\n";
+                  << "  Destination:   \033[1;32m" << path_utf8((target_dir / it.filename)) << "\033[0m\n";
     }
     std::cout << "\033[1;36m===================================================================\033[0m\n\n";
 
@@ -1686,10 +1606,10 @@ bool pull_model_from_hub(
         }
         if (!pull_url_is_safe(it.url, err_msg)) return false;
         if (!pull_url_host_is_public(it.url, err_msg)) return false;
-        fs::path dest_path = target_dir / it.filename;
+        fs::path dest_path = target_dir / utf8_path(it.filename);
         fs::path tmp_path = dest_path;
         tmp_path += ".part";
-        out_file = dest_path.string();
+        out_file = path_utf8(dest_path);
         HINTERNET hInternet = InternetOpenA("MoE-Stream-Engine/1.0", INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, 0);
         if (!hInternet) {
             err_msg = "Failed to initialize WinINet network subsystem (Error: " + std::to_string(GetLastError()) + ")";
@@ -1740,9 +1660,9 @@ bool pull_model_from_hub(
             InternetCloseHandle(hInternet);
             return false;
         }
-        std::ofstream ofs(tmp_path, std::ios::binary);
+        std::ofstream ofs(utf8_path(tmp_path), std::ios::binary);
         if (!ofs) {
-            err_msg = "Could not open destination file for writing: " + tmp_path.string();
+            err_msg = "Could not open destination file for writing: " + path_utf8(tmp_path);
             InternetCloseHandle(hFile);
             InternetCloseHandle(hInternet);
             return false;
@@ -1776,8 +1696,8 @@ bool pull_model_from_hub(
         std::cout << "\n\n";
         if (over_cap) {
             std::error_code ec;
-            fs::remove(tmp_path, ec);
-            err_msg = "Download exceeded the 200 GiB size limit: " + dest_path.string();
+            fs::remove(utf8_path(tmp_path), ec);
+            err_msg = "Download exceeded the 200 GiB size limit: " + path_utf8(dest_path);
             return false;
         }
         if (downloaded == 0) {
@@ -1785,32 +1705,32 @@ bool pull_model_from_hub(
             return false;
         }
         if (total_bytes > 0 && downloaded != total_bytes) {
-            err_msg = "Size mismatch for " + dest_path.string() + ": downloaded " +
+            err_msg = "Size mismatch for " + path_utf8(dest_path) + ": downloaded " +
                       std::to_string(downloaded) + " bytes, expected " + std::to_string(total_bytes) +
                       " bytes — download incomplete, retry.";
             return false;
         }
         if (!it.sha256.empty()) {
             std::string actual;
-            if (!sha256_file_hex(tmp_path.string(), actual) || to_lower(actual) != to_lower(it.sha256)) {
+            if (!sha256_file_hex(path_utf8(tmp_path), actual) || to_lower(actual) != to_lower(it.sha256)) {
                 std::error_code ec;
-                fs::remove(tmp_path, ec);
-                err_msg = "SHA-256 mismatch for " + dest_path.string() + " — download corrupt or tampered, deleting file";
+                fs::remove(utf8_path(tmp_path), ec);
+                err_msg = "SHA-256 mismatch for " + path_utf8(dest_path) + " — download corrupt or tampered, deleting file";
                 return false;
             }
-            std::cout << "[PULL] Integrity verified (SHA-256): " << dest_path.string() << "\n";
+            std::cout << "[PULL] Integrity verified (SHA-256): " << path_utf8(dest_path) << "\n";
         }
         if (!validate_model_file(tmp_path, it.filename, err_msg)) {
             std::error_code ec;
-            fs::remove(tmp_path, ec);
+            fs::remove(utf8_path(tmp_path), ec);
             return false;
         }
         {
             std::error_code ec;
-            fs::rename(tmp_path, dest_path, ec);
+            fs::rename(utf8_path(tmp_path), utf8_path(dest_path), ec);
             if (ec) {
-                err_msg = "Could not promote downloaded file to " + dest_path.string();
-                fs::remove(tmp_path, ec);
+                err_msg = "Could not promote downloaded file to " + path_utf8(dest_path);
+                fs::remove(utf8_path(tmp_path), ec);
                 return false;
             }
         }
@@ -1819,8 +1739,8 @@ bool pull_model_from_hub(
     // POSIX: curl via fork/exec (no shell), resume, Content-Length check.
     for (size_t i = 0; i < items.size(); ++i) {
         const auto& it = items[i];
-        fs::path dest_path = target_dir / it.filename;
-        if (i == 0) out_file = dest_path.string();
+        fs::path dest_path = target_dir / utf8_path(it.filename);
+        if (i == 0) out_file = path_utf8(dest_path);
         bool show_progress = (on_progress == nullptr);
         if (!curl_download(it.url, dest_path, it.size, it.sha256, show_progress,
                            (items.size() == 1) ? on_progress : nullptr, err_msg)) {
@@ -1847,8 +1767,8 @@ bool pull_model_from_hub(
     uint64_t total_downloaded = 0;
     for (const auto& it : items) {
         std::error_code ec;
-        fs::path p = target_dir / it.filename;
-        if (fs::exists(p, ec) && !ec) total_downloaded += fs::file_size(p, ec);
+        fs::path p = target_dir / utf8_path(it.filename);
+        if (fs::exists(utf8_path(p), ec) && !ec) total_downloaded += fs::file_size(utf8_path(p), ec);
     }
     std::cout << "\n\033[1;32m[SUCCESS] MoE Model downloaded & verified successfully!\033[0m\n"
               << "  File Path:      " << out_file << "\n"
@@ -1879,9 +1799,9 @@ bool pull_model_from_hub(
                   << "  The engine CANNOT load a single shard as a model. Merge the parts first:\n"
                   << "    ./build/moe_engine convert --merge " << out_file;
         for (size_t i = 1; i < items.size(); ++i) {
-            std::cout << " " << (target_dir / items[i].filename).string();
+            std::cout << " " << path_utf8((target_dir / items[i].filename));
         }
-        std::cout << " -o " << (target_dir / "merged.gguf").string() << "\n\n";
+        std::cout << " -o " << path_utf8((target_dir / "merged.gguf")) << "\n\n";
     } else {
         std::cout << "To launch this model immediately with the Engine & Studio:\n"
                   << "  \033[1;33m./build/moe_engine serve --model " << out_file << "\033[0m\n\n";

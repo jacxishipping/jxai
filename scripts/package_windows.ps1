@@ -1,87 +1,69 @@
-# Package a portable jxai-windows-x64.zip from a local MSVC build tree.
-# Usage (from repo root, after Release build + web build):
-#   pwsh -File scripts/package_windows.ps1
-#   pwsh -File scripts/package_windows.ps1 -OutDir dist -BuildDir build
-
+[CmdletBinding()]
 param(
-    [string]$BuildDir = "build",
-    [string]$OutDir = "dist",
-    [string]$ZipName = "jxai-windows-x64.zip"
+    [string]$BuildDir = 'build',
+    [string]$OutDir = 'dist',
+    [string]$ZipName = 'jxai-windows-x64.zip',
+    [ValidateSet('Debug', 'Release')][string]$Configuration = 'Release'
 )
 
-$ErrorActionPreference = "Stop"
-$Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
-Set-Location $Root
-
-function Find-Exe([string]$Name) {
-    $candidates = @(
-        (Join-Path $Root "$BuildDir\Release\$Name"),
-        (Join-Path $Root "$BuildDir\$Name"),
-        (Join-Path $Root $Name)
-    )
-    foreach ($c in $candidates) {
-        if (Test-Path $c) { return (Resolve-Path $c).Path }
+$ErrorActionPreference = 'Stop'
+$Root = Split-Path -Parent $PSScriptRoot
+$build = if ([IO.Path]::IsPathRooted($BuildDir)) { [IO.Path]::GetFullPath($BuildDir) } else { [IO.Path]::GetFullPath((Join-Path $Root $BuildDir)) }
+$output = if ([IO.Path]::IsPathRooted($OutDir)) { [IO.Path]::GetFullPath($OutDir) } else { [IO.Path]::GetFullPath((Join-Path $Root $OutDir)) }
+$rootPrefix = $Root.TrimEnd('\') + '\'
+if (-not $output.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) { throw 'OutDir must be inside the repository.' }
+for ($parent = $output; $parent -and $parent -ne $Root; $parent = [IO.Path]::GetDirectoryName($parent)) {
+    if ((Test-Path -LiteralPath $parent) -and ((Get-Item -LiteralPath $parent -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'OutDir must not pass through a filesystem junction or symbolic link.'
     }
-    return $null
+}
+if ([IO.Path]::GetFileName($ZipName) -ne $ZipName -or [IO.Path]::GetExtension($ZipName) -ne '.zip') { throw 'ZipName must be a .zip filename, not a path.' }
+$engine = Join-Path $build "$Configuration\moe_engine.exe"
+if (-not (Test-Path -LiteralPath $engine)) { $engine = Join-Path $build 'moe_engine.exe' }
+if (-not (Test-Path -LiteralPath $engine)) { throw 'moe_engine.exe is missing. Run scripts/build_windows.ps1 first.' }
+$studio = Join-Path $build 'windows-x64\studio'
+foreach ($required in @('Jxai.Studio.exe', 'Jxai.Studio.dll', 'Microsoft.UI.Xaml.dll', 'Jxai.Studio.pri', 'coreclr.dll', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $studio $required))) { throw "Native Studio publish output is incomplete: $required. Refusing to package a legacy or engine-only release." }
 }
 
-$engine = Find-Exe "moe_engine.exe"
-if (-not $engine) { throw "moe_engine.exe not found under $BuildDir (build Release first)" }
-$studio = Find-Exe "moe_studio.exe"
-
-$webDist = Join-Path $Root "web\dist\index.html"
-if (-not (Test-Path $webDist)) {
-    throw 'web\dist\index.html missing - run: cd web; npm ci; npm run build'
-}
-
-$stage = Join-Path $Root "$OutDir\jxai-windows-x64"
-if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+New-Item -ItemType Directory -Force -Path $output | Out-Null
+$container = Join-Path $output ('.package-' + [Guid]::NewGuid().ToString('N'))
+$stage = Join-Path $container 'jxai-windows-x64'
 New-Item -ItemType Directory -Path $stage | Out-Null
-New-Item -ItemType Directory -Path (Join-Path $stage "web\dist") | Out-Null
-New-Item -ItemType Directory -Path (Join-Path $stage "models\real") | Out-Null
-
-Copy-Item $engine (Join-Path $stage "moe_engine.exe")
-if ($studio) {
-    Copy-Item $studio (Join-Path $stage "moe_studio.exe")
-} else {
-    Write-Warning "moe_studio.exe not found - packaging engine-only zip"
-}
-
-# OpenMP runtime (vcomp*.dll) — required when moe_engine is built with /openmp.
-# Prefer the VS toolchain copy next to cl.exe; fall back to System32.
-$vcompCandidates = @()
 try {
-    $cl = Get-Command cl.exe -ErrorAction SilentlyContinue
-    if ($cl) {
-        $vsRoot = Split-Path (Split-Path (Split-Path $cl.Source))
-        $vcompCandidates += Get-ChildItem -Path $vsRoot -Recurse -Filter "vcomp140.dll" -ErrorAction SilentlyContinue |
-            Select-Object -ExpandProperty FullName
+    Copy-Item -LiteralPath $engine -Destination (Join-Path $stage 'moe_engine.exe')
+    Copy-Item -LiteralPath $studio -Destination (Join-Path $stage 'studio') -Recurse
+    foreach ($file in @('start_jxai.bat', 'run_studio.bat', 'LICENSE')) {
+        Copy-Item -LiteralPath (Join-Path $Root $file) -Destination $stage
     }
-} catch {}
-$vcompCandidates += @(
-    "$env:SystemRoot\System32\vcomp140.dll",
-    "$env:SystemRoot\SysWOW64\vcomp140.dll"
-)
-$vcomp = $vcompCandidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
-if ($vcomp) {
-    Copy-Item $vcomp (Join-Path $stage "vcomp140.dll")
-    Write-Host "Bundled OpenMP runtime: $vcomp"
-} else {
-    Write-Warning "vcomp140.dll not found - OpenMP may require the VC++ redistributable"
+    Copy-Item -LiteralPath (Join-Path $Root 'packaging\README-WINDOWS.txt') -Destination (Join-Path $stage 'README-WINDOWS.txt')
+    New-Item -ItemType Directory -Path (Join-Path $stage 'models\real') -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $stage 'models\real\.gitkeep') -Value ''
+    $web = Join-Path $Root 'web\dist'
+    if (Test-Path -LiteralPath (Join-Path $web 'index.html')) {
+        New-Item -ItemType Directory -Path (Join-Path $stage 'web') | Out-Null
+        Copy-Item -LiteralPath $web -Destination (Join-Path $stage 'web\dist') -Recurse
+    }
+    $runtime = Join-Path $env:SystemRoot 'System32\vcomp140.dll'
+    if (-not (Test-Path -LiteralPath $runtime)) {
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+        if (Test-Path -LiteralPath $vswhere) {
+            $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            if ($vs) { $runtime = Get-ChildItem -LiteralPath (Join-Path $vs 'VC\Redist\MSVC') -Recurse -Filter vcomp140.dll | Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1 -ExpandProperty FullName }
+        }
+    }
+    if (-not $runtime -or -not (Test-Path -LiteralPath $runtime)) { throw 'The x64 OpenMP runtime vcomp140.dll is required. Install the Visual C++ x64 redistributable before packaging.' }
+    Copy-Item -LiteralPath $runtime -Destination (Join-Path $stage 'vcomp140.dll')
+    $zip = Join-Path $output $ZipName
+    Compress-Archive -LiteralPath $stage -DestinationPath $zip -Force
+    Write-Host "Packaged native Windows 11 app: $zip"
+    Get-Item -LiteralPath $zip | Select-Object FullName, Length
+} finally {
+    $resolvedContainer = [IO.Path]::GetFullPath($container)
+    if (-not $resolvedContainer.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase) -or
+        [IO.Path]::GetDirectoryName($resolvedContainer) -ne $output -or
+        -not ([IO.Path]::GetFileName($resolvedContainer).StartsWith('.package-'))) {
+        throw 'Refusing to remove an unverified staging path.'
+    }
+    if (Test-Path -LiteralPath $resolvedContainer) { Remove-Item -LiteralPath $resolvedContainer -Recurse -Force }
 }
-
-Copy-Item -Recurse (Join-Path $Root "web\dist\*") (Join-Path $stage "web\dist\")
-Copy-Item (Join-Path $Root "start_jxai.bat") $stage
-Copy-Item (Join-Path $Root "run_studio.bat") $stage
-Copy-Item (Join-Path $Root "packaging\README-WINDOWS.txt") (Join-Path $stage "README-WINDOWS.txt")
-
-# Empty placeholder so the folder exists in the zip.
-Set-Content -Path (Join-Path $stage "models\real\.gitkeep") -Value ""
-
-New-Item -ItemType Directory -Force -Path (Join-Path $Root $OutDir) | Out-Null
-$zipPath = Join-Path $Root "$OutDir\$ZipName"
-if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
-Compress-Archive -Path $stage -DestinationPath $zipPath -Force
-
-Write-Host "Packaged: $zipPath"
-Get-Item $zipPath | Format-List FullName, Length

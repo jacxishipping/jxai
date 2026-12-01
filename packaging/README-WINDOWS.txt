@@ -1,64 +1,84 @@
-JXAI for Windows (x64)
-======================
+JXAI Studio for Windows 11 (x64)
+================================
 
-This zip is a prebuilt package — you do NOT need CMake, MSVC, or a compiler.
-
-Contents
---------
-  moe_engine.exe   Native inference engine + OpenAI-compatible HTTP server
-  moe_studio.exe   Direct2D desktop UI (optional)
-  start_jxai.bat   Start the engine + open the web UI
-  run_studio.bat   Start the engine + MoE Studio
-  web\dist\        Built-in chat UI (served by the engine)
-  models\real\     Put downloaded GGUF models here
-  vcomp140.dll     OpenMP runtime (when bundled) for multi-core matmul
+Native WinUI 3 desktop application, built with Windows App SDK 2.7,
+Windows 11 SDK 10.0.26100.0, and .NET 10. No browser shell, Tauri,
+or legacy Direct2D application is included.
 
 Requirements
 ------------
-  - Windows 10/11 x64
-  - CPU with AVX2 (Intel Haswell / AMD Excavator or newer)
-  - A real GGUF model (not included — download separately)
+- Windows 11 x64, build 22000 or newer.
+- x64 CPU with AVX2, FMA, F16C, and OS-enabled AVX state.
+  Unsupported CPUs are rejected before engine initialization with a clear
+  stderr message and exit code 1; there is no scalar-only Windows fallback.
+- A compatible GGUF model, downloaded separately.
+- No SDK, compiler, Node.js, Python, or separate .NET installation is
+  required to run this self-contained portable package.
 
-IMPORTANT — GPU PCs
--------------------
-Inference runs on the **CPU** (AVX2 + OpenMP). Vulkan is detection-only;
-there are no CUDA / DirectML / Vulkan compute kernels yet. Your GPU will
-stay idle — that is expected. Speed comes from:
-
-  1. Using all CPU cores (OpenMP — default = all logical cores)
-  2. Choosing a smaller / more quantized GGUF (e.g. Q4_K_M 1B–3B)
-  3. Keeping context short for chat
-
-Quick start
------------
-1. Unzip anywhere (e.g. Desktop\jxai-windows-x64).
-
-2. Download a small model into models\real\, for example in PowerShell
-   from this folder:
-
-     .\moe_engine.exe pull Qwen/Qwen2.5-0.5B-Instruct-GGUF --out models\real
-
-   Or copy any compatible .gguf into models\real\ and set MOE_MODEL.
-
-3. Double-click start_jxai.bat
-   - Web UI:  http://127.0.0.1:8001/
-   - Health:  http://127.0.0.1:8001/health
-   - Chat:    http://127.0.0.1:8001/v1/chat/completions
-
-4. Optional: double-click run_studio.bat for the native Direct2D app.
-
-Speed tips
-----------
-  - Leave OMP_NUM_THREADS unset (engine uses all cores), or set it
-    explicitly, e.g.  set OMP_NUM_THREADS=16
-  - Prefer Q4_K_M / Q4_0 over Q8 / F16 on CPU
-  - Prefer ~0.5B–3B instruct models for interactive chat
-  - First load of a large GGUF prefaults pages (can take a few seconds);
-    later tokens should be smoother
-
-Notes
+Start
 -----
-  - Models are large; keep them under models\real\ next to the .exe files.
-  - First pull needs network access (Hugging Face).
-  - Antivirus may scan new .exe files the first time — that is normal.
-  - Source / issues: https://github.com/jacxishipping/jxai
+1. Extract the ENTIRE zip, keeping the studio subfolder intact.
+2. Double-click start_jxai.bat or run_studio.bat.
+3. Open Models & engine, browse to a real GGUF, and click Start engine.
+4. Wait for Connected, then return to Workspace and chat.
+
+To download a model, run this command from the extracted folder:
+  .\moe_engine.exe pull Qwen/Qwen2.5-0.5B-Instruct-GGUF --out models\real
+
+You can also run studio\Jxai.Studio.exe directly. To preselect a file:
+  run_studio.bat --model "D:\Models\my-model.gguf" --port 8001
+
+Features
+--------
+- Native Windows 11 Mica, system/light/dark themes, accessible WinUI
+  controls, per-monitor DPI, native caption buttons and Snap Layouts.
+- Cancellable streaming chat, optional reasoning, selectable responses,
+  message copying, safe text-file context, and Markdown export.
+- Saved conversations with rename/delete, atomic local persistence,
+  recovery backups, and non-destructive legacy conversation import.
+- Native model picker, model discovery/hot-loading, managed engine
+  lifecycle, bounded logs, and live hardware/memory/cache diagnostics.
+- HTTPS remote engine connections and optional Windows Credential
+  Locker API-key storage (never plaintext JSON).
+- Single-instance activation and remembered window size.
+
+Keyboard
+--------
+Ctrl+Enter  Send                 Ctrl+N  New conversation
+Ctrl+L      Focus prompt         Ctrl+E  Export Markdown
+Esc         Stop generation
+
+Engine and security notes
+-------------------------
+Inference runs on CPU (AVX2 + OpenMP). GPU detection is not GPU compute.
+MoE routing defaults to exact top-K. A positive cache_route_epsilon in native
+/v1/config explicitly enables approximate cache-biased expert substitutions,
+which can change outputs; zero disables them. /health reports this policy.
+The app never silently creates a toy model or downloads model weights.
+Managed engines bind to loopback only. Remote engines require HTTPS.
+Only the engine started by this app can be stopped by this app.
+By default that engine is stopped when the app exits; change this in
+Settings if you intentionally want it to keep running.
+
+Settings and chats: %LOCALAPPDATA%\JXAI\Studio\studio.json
+Crash diagnostics: %LOCALAPPDATA%\JXAI\Studio\crash.log
+API keys: Windows Credential Locker, only when explicitly enabled.
+Existing moe_studio_sessions.json is imported but never deleted.
+
+Optional web UI
+---------------
+If web\dist is present, the same engine also serves it at the configured
+loopback URL (default http://127.0.0.1:8001/). The Windows app itself
+does not require the web bundle.
+
+Contents
+--------
+studio\            Complete self-contained native app and runtimes
+moe_engine.exe     Inference engine and HTTP API
+vcomp140.dll       x64 OpenMP runtime
+models\real\       Suggested location for downloaded GGUF models
+start_jxai.bat     Native Windows 11 app launcher
+run_studio.bat     Same launcher, with optional --model / --port
+web\dist\          Optional independent web UI
+
+Source and issues: https://github.com/jacxishipping/jxai

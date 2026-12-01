@@ -1,3 +1,5 @@
+#include "cli_entry.h"
+#include "file_utils.h"
 #include "common.h"
 #include "transformer.h"
 #include "gguf.h"
@@ -7,11 +9,12 @@
 #include "server.h"
 #include "tokenizer.h"
 #include "vulkan_backend.h"
+#include "verification.h"
+#include <algorithm>
 #include <iostream>
 #include <string>
 #include <vector>
 #include <filesystem>
-#include <cassert>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -61,7 +64,7 @@ void print_usage() {
               << "  moe_engine serve  --model <file> [--port 8000] [--host 127.0.0.1] [--allow-insecure-remote] [--web-dir web/dist]\n"
               << "                    [--backend auto|cpu|llama] [--llama-server <path>] [--llama-port 8010]\n"
               << "                    [auto: GPU+llama-server → llama.cpp; no GPU → native CPU]\n"
-              << "  moe_engine studio [--model <file>] [--port 8000] [launch native C++ Windows desktop app]\n"
+              << "  moe_engine studio [--model <file>] [--port 8001] [launch native Windows 11 WinUI Studio]\n"
               << "  moe_engine pull   <repo|url> [--out <dir>]       [stream & verify models from Hugging Face hub]\n"
               << "  moe_engine pull --list <repo>                  [list available .gguf files (no download)]\n"
               << "  moe_engine convert --merge <shard1.gguf> [shard2.gguf ...] -o <merged.gguf>\n"
@@ -108,7 +111,7 @@ bool run_hardware_doctor() {
     std::string test_bench_file = "nvme_speed_bench.tmp";
     const size_t bench_size = 32 * 1024 * 1024; // 32MB test block
     {
-        std::ofstream ofs(test_bench_file, std::ios::binary);
+        std::ofstream ofs(utf8_path(test_bench_file), std::ios::binary);
         std::vector<char> block(1024 * 1024, 0x5A);
         for (size_t b = 0; b < 32; ++b) ofs.write(block.data(), block.size());
     }
@@ -116,7 +119,7 @@ bool run_hardware_doctor() {
     // Benchmark Sequential Read
     double t_seq_start = now_ms();
     {
-        std::ifstream ifs(test_bench_file, std::ios::binary);
+        std::ifstream ifs(utf8_path(test_bench_file), std::ios::binary);
         std::vector<char> read_buf(1024 * 1024);
         while (ifs.read(read_buf.data(), read_buf.size())) {}
     }
@@ -128,7 +131,7 @@ bool run_hardware_doctor() {
     const size_t chunk_4k = 4096;
     double t_rnd_start = now_ms();
     {
-        std::ifstream ifs(test_bench_file, std::ios::binary);
+        std::ifstream ifs(utf8_path(test_bench_file), std::ios::binary);
         std::vector<char> rnd_buf(chunk_4k);
         for (size_t i = 0; i < num_random_reads; ++i) {
             uint64_t offset = (i * 31337) % (bench_size - chunk_4k);
@@ -141,13 +144,13 @@ bool run_hardware_doctor() {
     double avg_latency_us = (rnd_ms * 1000.0) / static_cast<double>(num_random_reads);
 
     std::error_code ec;
-    fs::remove(test_bench_file, ec);
+    fs::remove(utf8_path(test_bench_file), ec);
 
     std::cout << "   Seq Read Speed:  \033[1;32m" << std::fixed << std::setprecision(1) << seq_mb_s << " MB/s\033[0m\n";
     std::cout << "   Random 4K IOPS:  \033[1;32m" << std::fixed << std::setprecision(0) << iops << " IOPS\033[0m (Avg Latency: "
               << std::fixed << std::setprecision(1) << avg_latency_us << " µs)\n";
 #ifdef _WIN32
-    std::cout << "   Windows BypassIO:\033[1;32m QUALIFIED (DirectStorage DMA Fast-Path Active)\033[0m\n";
+    std::cout << "   Windows BypassIO: Not implemented (Win32 overlapped IOCP reads; no DirectStorage DMA)\n";
 #else
     // Never claim Windows BypassIO/DirectStorage on Linux. Linux I/O here
     // is plain pread(); io_uring is not used.
@@ -177,14 +180,6 @@ bool run_hardware_doctor() {
         std::cout << "   Compute Mode:    CPU (" << hw.simd_backend << ")\n";
     }
 
-    // Verdict reflects only what was actually detected on THIS machine.
-    // The engine runs on any x86-64 CPU: AVX2 dots > scalar fallback,
-    // all fully functional — so the verdict names the active path
-    // instead of failing machines without AVX2. (AVX-512 dots are NOT
-    // ranked above AVX2: on this VM they measure ~5x slower than AVX2
-    // on prefill and have no Test 1 coverage, so they are off by
-    // default; see cpu_has_avx512bw in src/quant.cpp.) Vulkan compute,
-    // large-scale MoE streaming and DirectStorage are not claimed here.
     {
         std::string path = "scalar path (AVX2 not detected; expect slower inference)";
         if (avx512_active) path = "AVX-512 dot kernels";
@@ -201,7 +196,7 @@ bool run_verification_tests() {
     std::cout << "\n\033[1;33m[TEST] Running MoE Engine Rigorous 11-Point Verification Suite...\033[0m\n";
 
     // 1. Quantization & Dot Product Verification
-    std::cout << "  [1/10] Testing Q4_0, Q8_0, IQ4_NL, Q4_K, Q5_K & Q6_K SIMD dot products...";
+    std::cout << "  [1/11] Testing Q4_0, Q8_0, IQ4_NL, Q4_K, Q5_K & Q6_K SIMD dot products...";
     const int K = 128;
     std::vector<float> x(K), y(K);
     for (int i = 0; i < K; ++i) {
@@ -244,22 +239,22 @@ bool run_verification_tests() {
     float q5k_q8_dot = vec_dot_q5_K_q8_0(q5k_buf.data(), reinterpret_cast<const block_q8_0*>(y256_q8.data()), K256);
     float q6k_q8_dot = vec_dot_q6_K_q8_0(q6k_buf.data(), reinterpret_cast<const block_q8_0*>(y256_q8.data()), K256);
 
-    assert(std::fabs(ref_dot - q8_dot) < 0.2f);
-    assert(std::fabs(ref_dot - q4_dot) < 0.8f);
-    assert(std::fabs(ref_dot256 - q4k_dot) < 3.0f);
-    assert(std::fabs(ref_dot256 - q5k_dot) < 2.0f);
-    assert(std::fabs(ref_dot256 - q6k_dot) < 1.0f);
-    assert(std::fabs(q4k_dot - q4k_q8_dot) < 0.5f);
-    assert(std::fabs(q5k_dot - q5k_q8_dot) < 0.5f);
-    assert(std::fabs(q6k_dot - q6k_q8_dot) < 0.5f);
+    verification_require(std::fabs(ref_dot - q8_dot) < 0.2f, "Q8_0 dot product stays within its reference tolerance");
+    verification_require(std::fabs(ref_dot - q4_dot) < 0.8f, "Q4_0 dot product stays within its reference tolerance");
+    verification_require(std::fabs(ref_dot256 - q4k_dot) < 3.0f, "Q4_K dot product stays within its reference tolerance");
+    verification_require(std::fabs(ref_dot256 - q5k_dot) < 2.0f, "Q5_K dot product stays within its reference tolerance");
+    verification_require(std::fabs(ref_dot256 - q6k_dot) < 1.0f, "Q6_K dot product stays within its reference tolerance");
+    verification_require(std::fabs(q4k_dot - q4k_q8_dot) < 0.5f, "Q4_K Q8 dot agrees with the float-input kernel");
+    verification_require(std::fabs(q5k_dot - q5k_q8_dot) < 0.5f, "Q5_K Q8 dot agrees with the float-input kernel");
+    verification_require(std::fabs(q6k_dot - q6k_q8_dot) < 0.5f, "Q6_K Q8 dot agrees with the float-input kernel");
 
     std::vector<float> deq256(K256);
     dequantize_row_q4_K(q4k_buf.data(), deq256.data(), K256);
-    assert(std::fabs(q4k_dot - vec_dot_f32(deq256.data(), y256.data(), K256)) < 1e-3f);
+    verification_require(std::fabs(q4k_dot - vec_dot_f32(deq256.data(), y256.data(), K256)) < 1e-3f, "Q4_K SIMD dot agrees with dequantized FP32");
     dequantize_row_q5_K(q5k_buf.data(), deq256.data(), K256);
-    assert(std::fabs(q5k_dot - vec_dot_f32(deq256.data(), y256.data(), K256)) < 1e-3f);
+    verification_require(std::fabs(q5k_dot - vec_dot_f32(deq256.data(), y256.data(), K256)) < 1e-3f, "Q5_K SIMD dot agrees with dequantized FP32");
     dequantize_row_q6_K(q6k_buf.data(), deq256.data(), K256);
-    assert(std::fabs(q6k_dot - vec_dot_f32(deq256.data(), y256.data(), K256)) < 1e-3f);
+    verification_require(std::fabs(q6k_dot - vec_dot_f32(deq256.data(), y256.data(), K256)) < 1e-3f, "Q6_K SIMD dot agrees with dequantized FP32");
 
     // 1b. New quant types (Q4_1/Q5_0/Q5_1/Q8_1/Q2_K/Q3_K/Q8_K/IQ2_XXS/
     // IQ2_XS/IQ3_XXS/IQ1_S/IQ1_M): quantize -> dequantize -> dot must
@@ -642,33 +637,33 @@ bool run_verification_tests() {
         // and removed afterwards (same pattern as the section-11
         // security fixtures).
         {
-            fs::path dir = fs::path("models") / "test_wsc_1e";
+            fs::path dir = utf8_path("models") / "test_wsc_1e";
             std::error_code fec;
-            fs::create_directories(dir, fec);
+            fs::create_directories(utf8_path(dir), fec);
             auto write_tj = [&](const std::string& name, const std::string& js) {
                 fs::path p = dir / name;
-                std::ofstream f(p, std::ios::binary);
+                std::ofstream f(utf8_path(p), std::ios::binary);
                 f << js;
                 f.close();
                 return p;
             };
             Tokenizer tj;
             // Surrogate pair -> U+1F600 (F0 9F 98 80).
-            if (!tj.load_tokenizer_json(write_tj("pair.json", "{\"vocab\": {\"\\uD83D\\uDE00\": 0, \"a\": 1}}").string())) return fail1e("tokenizer.json surrogate pair did not load");
+            if (!tj.load_tokenizer_json(path_utf8(write_tj("pair.json", "{\"vocab\": {\"\\uD83D\\uDE00\": 0, \"a\": 1}}")))) return fail1e("tokenizer.json surrogate pair did not load");
             if (tj.vocab()[0] != "\xF0\x9F\x98\x80") return fail1e("surrogate pair did not decode to U+1F600");
             // Lone surrogates -> U+FFFD (EF BF BD).
-            if (!tj.load_tokenizer_json(write_tj("lone.json", "{\"vocab\": {\"\\uD83D\": 0, \"\\uDE00\": 1, \"a\": 2}}").string())) return fail1e("tokenizer.json lone surrogates did not load");
+            if (!tj.load_tokenizer_json(path_utf8(write_tj("lone.json", "{\"vocab\": {\"\\uD83D\": 0, \"\\uDE00\": 1, \"a\": 2}}")))) return fail1e("tokenizer.json lone surrogates did not load");
             if (tj.vocab()[0] != "\xEF\xBF\xBD" || tj.vocab()[1] != "\xEF\xBF\xBD") return fail1e("lone surrogates did not become U+FFFD");
             // Out-of-range / negative / '+' ids must fail the load (the
             // old std::stoul wrapped a negative id into a huge uint32
             // and vocab_.assign(max_id + 1) tried to allocate it).
-            if (tj.load_tokenizer_json(write_tj("huge.json", "{\"vocab\": {\"a\": 2000000}}").string())) return fail1e("tokenizer.json id 2000000 accepted");
-            if (tj.load_tokenizer_json(write_tj("neg.json", "{\"vocab\": {\"a\": -1}}").string())) return fail1e("tokenizer.json negative id accepted");
-            if (tj.load_tokenizer_json(write_tj("plus.json", "{\"vocab\": {\"a\": +1}}").string())) return fail1e("tokenizer.json '+' id accepted");
+            if (tj.load_tokenizer_json(path_utf8(write_tj("huge.json", "{\"vocab\": {\"a\": 2000000}}")))) return fail1e("tokenizer.json id 2000000 accepted");
+            if (tj.load_tokenizer_json(path_utf8(write_tj("neg.json", "{\"vocab\": {\"a\": -1}}")))) return fail1e("tokenizer.json negative id accepted");
+            if (tj.load_tokenizer_json(path_utf8(write_tj("plus.json", "{\"vocab\": {\"a\": +1}}")))) return fail1e("tokenizer.json '+' id accepted");
             // An added-token id above the cap is skipped, not allocated.
-            if (!tj.load_tokenizer_json(write_tj("added.json", "{\"vocab\": {\"a\": 0}, \"added_tokens\": [{\"id\": 2000000, \"content\": \"X\"}]}").string())) return fail1e("tokenizer.json with huge added-token id did not load");
+            if (!tj.load_tokenizer_json(path_utf8(write_tj("added.json", "{\"vocab\": {\"a\": 0}, \"added_tokens\": [{\"id\": 2000000, \"content\": \"X\"}]}")))) return fail1e("tokenizer.json with huge added-token id did not load");
             if (tj.vocab_size() != 1) return fail1e("huge added-token id resized the vocab");
-            fs::remove_all(dir, fec);
+            fs::remove_all(utf8_path(dir), fec);
             std::cout << " [tokenizer.json fixtures ok]";
         }
         // -- sampler direct checks (no loaded model needed): greedy is
@@ -689,6 +684,13 @@ bool run_verification_tests() {
             uint32_t sampled = sampler_engine.sample_next_token(lg, hist, {1.0f, 40, 2.0f, 1.1f, 42});
             if (sampled >= lg.size()) return fail1e("top_p 2.0 must fall back to nucleus-off and return a valid id");
             if (sampler_engine.sample_next_token({}, hist, {0.0f, 1, 0.9f, 1.0f, 42}) != 0) return fail1e("empty logits must return 0");
+            if (sampler_engine.sample_next_token({2.0f, 5.0f, 4.0f}, {1, 1, 1}, {0.0f, 1, 1.0f, 1.1f, 42}) != 1) return fail1e("repetition penalty must apply once per distinct token");
+            if (sampler_engine.sample_next_token({-2.0f, -1.0f, -1.2f}, {1, 1, 1}, {0.0f, 1, 1.0f, 1.1f, 42}) != 1) return fail1e("negative logits must not compound repetition penalties");
+            if (sampler_engine.sample_next_token({5.0f, 4.8f}, {0}, {0.0f, 1, 1.0f, 1.1f, 42}) != 1) return fail1e("token id zero must not be exempt from repetition penalties");
+            std::vector<float> arbitrary_vocab(221, -10.0f);
+            arbitrary_vocab[1] = 4.8f;
+            arbitrary_vocab[220] = 5.0f;
+            if (sampler_engine.sample_next_token(arbitrary_vocab, {220}, {0.0f, 1, 1.0f, 1.1f, 42}) != 1) return fail1e("repetition penalty must not hardcode tokenizer-specific whitespace ids");
             std::cout << " [sampler guards ok]";
         }
     }
@@ -711,7 +713,7 @@ bool run_verification_tests() {
         }
         std::vector<uint8_t> toy_bytes;
         {
-            std::ifstream f(toy_path, std::ios::binary);
+            std::ifstream f(utf8_path(toy_path), std::ios::binary);
             toy_bytes.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
         }
         if (toy_bytes.size() < 64) return fail1f("forged toy model unexpectedly small");
@@ -736,12 +738,12 @@ bool run_verification_tests() {
             p += 8 * n_dims;
             t0_type_off = p;
         }
-        fs::path dir = fs::path("models") / "test_wsc_1f";
+        fs::path dir = utf8_path("models") / "test_wsc_1f";
         std::error_code fec;
-        fs::create_directories(dir, fec);
+        fs::create_directories(utf8_path(dir), fec);
         auto write_patched = [&](const std::string& name, const std::vector<uint8_t>& bytes) {
             fs::path p = dir / name;
-            std::ofstream f(p, std::ios::binary);
+            std::ofstream f(utf8_path(p), std::ios::binary);
             f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
             f.close();
             return p;
@@ -749,7 +751,7 @@ bool run_verification_tests() {
         auto open_must_fail = [&](const fs::path& p, const std::string& what) {
             ModelFile mf;
             std::string e;
-            if (mf.open(p.string(), e)) return fail1f(what + " opened successfully (must fail)");
+            if (mf.open(path_utf8(p), e)) return fail1f(what + " opened successfully (must fail)");
             return true;
         };
         // -- GGUF header patches (same-length, in-place).
@@ -757,7 +759,7 @@ bool run_verification_tests() {
             // Positive control: the unpatched copy opens.
             ModelFile mf;
             std::string e;
-            if (!mf.open(write_patched("good.gguf", toy_bytes).string(), e)) return fail1f("unpatched toy copy failed to open: " + e);
+            if (!mf.open(path_utf8(write_patched("good.gguf", toy_bytes)), e)) return fail1f("unpatched toy copy failed to open: " + e);
         }
         {
             auto b = toy_bytes; b[0] = 'X';
@@ -808,7 +810,7 @@ bool run_verification_tests() {
             auto open_st = [&](const std::string& name, const std::vector<uint8_t>& bytes, bool must_open) {
                 ModelFile mf;
                 std::string e;
-                bool ok = mf.open(write_patched(name, bytes).string(), e);
+                bool ok = mf.open(path_utf8(write_patched(name, bytes)), e);
                 if (must_open && !ok) return fail1f("valid SafeTensors " + name + " failed to open: " + e);
                 if (!must_open && ok) return fail1f("malformed SafeTensors " + name + " opened (must fail)");
                 return true;
@@ -844,8 +846,8 @@ bool run_verification_tests() {
             // load_model must fail for the patched files, not just open.
             MoETransformerEngine bad_eng;
             std::string e;
-            if (bad_eng.load_model((dir / "badtver.gguf").string(), e)) return fail1f("load_model accepted GGUF version 99");
-            if (bad_eng.load_model((dir / "badtype.gguf").string(), e)) return fail1f("load_model accepted unknown tensor type");
+            if (bad_eng.load_model(path_utf8((dir / "badtver.gguf")), e)) return fail1f("load_model accepted GGUF version 99");
+            if (bad_eng.load_model(path_utf8((dir / "badtype.gguf")), e)) return fail1f("load_model accepted unknown tensor type");
         }
         {
             // forward_token entry guards.
@@ -870,28 +872,14 @@ bool run_verification_tests() {
             eng.reset_slot(0);
             eng.generate_stream("hello", 8, 100, false, {0.0f, 1, 0.9f, 1.0f, 42}, counter);
             if (calls != 0) return fail1f("generate_stream with slot 100 produced tokens");
-            // Cancellation: the callback refuses the first piece it is
-            // offered, so the run stops after exactly one invocation
-            // (the tail flush is suppressed after a cancel). The same
-            // prompt with an accepting callback must deliver more
-            // pieces. Sampling uses the chat CLI's config (temp 0,
-            // top_k 40, penalty 1.1): the toy's pure-greedy path
-            // (top_k 1, penalty 1.0) stalls immediately on this toy —
-            // its first sampled tokens are think/stop tokens that
-            // produce no decodable piece in 24 steps — while the
-            // shipped chat config generates reasoning pieces. The
-            // cancellation semantics under test are config-independent.
-            // 24 tokens, not 8: the streaming decoder completes its
-            // first piece only after ~9 generated tokens (verified:
-            // 8 tokens -> 0 pieces, 24 tokens -> 5 pieces).
             int cancel_calls = 0;
             eng.reset_slot(0);
-            eng.generate_stream("MoE Architecture", 24, 0, true, {0.0f, 40, 0.9f, 1.1f, 42},
+            eng.generate_stream("MoE Architecture", 24, 0, true, {0.0f, 1, 1.0f, 1.0f, 42},
                 [&](const std::string&, bool, uint32_t, const ProfileSample&) { ++cancel_calls; return false; });
             if (cancel_calls != 1) return fail1f("cancelled generate_stream must invoke the callback exactly once (got " + std::to_string(cancel_calls) + ")");
             int accept_calls = 0;
             eng.reset_slot(0);
-            eng.generate_stream("MoE Architecture", 24, 0, true, {0.0f, 40, 0.9f, 1.1f, 42},
+            eng.generate_stream("MoE Architecture", 24, 0, true, {0.0f, 1, 1.0f, 1.0f, 42},
                 [&](const std::string&, bool, uint32_t, const ProfileSample&) { ++accept_calls; return true; });
             if (accept_calls == 0) return fail1f("accepting generate_stream delivered nothing");
             if (accept_calls <= cancel_calls) return fail1f("cancelled generation must stop earlier than the accepting run");
@@ -915,6 +903,115 @@ bool run_verification_tests() {
             if (!eng.verify_speculative_batch(0, many, {0.0f, 1, 0.9f, 1.0f, 42}).empty()) return fail1f("verify_speculative_batch accepted 100 draft tokens");
             if (!eng.verify_speculative_batch(0, {eng.tokenizer().vocab_size()}, {0.0f, 1, 0.9f, 1.0f, 42}).empty()) return fail1f("verify_speculative_batch accepted an out-of-vocab draft token");
             if (!eng.verify_speculative_batch(100, {1, 2}, {0.0f, 1, 0.9f, 1.0f, 42}).empty()) return fail1f("verify_speculative_batch accepted slot 100");
+        }
+        {
+            ModelHyperparams hp{};
+            hp.n_layers = 2; hp.kv_dim = 4; hp.kv_cache_capacity = 96;
+            constexpr size_t block_bytes = 2 * 4 * KV_BLOCK_TOKENS * 4;
+            auto budget = std::make_shared<KVPageBudget>(3, 3 * block_bytes);
+            KVCacheSlot slot, other;
+            slot.init(0, hp, budget); other.init(1, hp, budget);
+            if (slot.memory_bytes() || budget->snapshot().used_blocks) return fail1f("KV initialization allocated eager pages");
+            slot.ensure_tokens(16);
+            if (slot.pages_allocated() != 1) return fail1f("16 KV tokens must use one block");
+            slot.ensure_tokens(17);
+            if (slot.pages_allocated() != 2) return fail1f("17 KV tokens must use two blocks");
+            slot.ensure_tokens(48);
+            for (uint32_t token = 0; token < 48; ++token) {
+                slot.token_history.push_back(token + 1);
+                for (uint32_t layer = 0; layer < 2; ++layer)
+                    for (uint32_t dim = 0; dim < 4; ++dim) {
+                        slot.key(layer, token)[dim] = static_cast<uint16_t>(1 + layer * 1000 + token * 8 + dim);
+                        slot.value(layer, token)[dim] = static_cast<uint16_t>(3001 + layer * 1000 + token * 8 + dim);
+                    }
+            }
+            slot.seq_pos = 48;
+            bool exhausted = false;
+            try { slot.ensure_tokens(49); } catch (const InferenceLimitError& error) { exhausted = error.status == 503; }
+            if (!exhausted || slot.pages_allocated() != 3 || budget->snapshot().used_blocks != 3)
+                return fail1f("KV pressure failed to preserve the existing allocation");
+            exhausted = false;
+            try { other.ensure_tokens(1); } catch (const InferenceLimitError& error) { exhausted = error.status == 503; }
+            if (!exhausted || other.pages_allocated()) return fail1f("KV slots bypassed the shared block budget");
+            slot.compact(hp, 17);
+            if (slot.seq_pos != 21 || slot.pages_allocated() != 2) return fail1f("KV compaction did not release a physical page");
+            for (uint32_t token = 0; token < 21; ++token) {
+                const auto source = token < 4 ? token : token + 27;
+                if (slot.token_history[token] != source + 1) return fail1f("Paged compaction lost token history");
+                for (uint32_t layer = 0; layer < 2; ++layer)
+                    for (uint32_t dim = 0; dim < 4; ++dim)
+                        if (slot.key(layer, token)[dim] != 1 + layer * 1000 + source * 8 + dim ||
+                            slot.value(layer, token)[dim] != 3001 + layer * 1000 + source * 8 + dim)
+                            return fail1f("Paged compaction corrupted cross-page key/value payloads");
+            }
+            slot.rollback(16);
+            if (slot.pages_allocated() != 1 || slot.token_history.size() != 16) return fail1f("KV rollback did not trim pages");
+            slot.clear(); other.ensure_tokens(1); other.clear();
+            if (budget->snapshot().used_bytes || budget->snapshot().used_blocks) return fail1f("KV clear leaked shared credits");
+            auto bytes_budget = std::make_shared<KVPageBudget>(20, block_bytes);
+            slot.init(0, hp, bytes_budget);
+            exhausted = false;
+            try { slot.ensure_tokens(17); } catch (const InferenceLimitError& error) { exhausted = error.status == 503; }
+            if (!exhausted || slot.pages_allocated() || bytes_budget->snapshot().used_bytes)
+                return fail1f("KV byte pressure failed to roll back a partial reservation");
+            auto original = eng.configured_runtime_limits();
+            auto limits = original;
+            limits.active_slots = 2; limits.max_context = 256; limits.paged_attention_blocks = 16;
+            limits.kv_cache_memory_bytes = 1ull << 20;
+            eng.configure_runtime(limits);
+            {
+                auto lease = eng.reserve_cache(1, 17);
+                auto changed = limits; changed.max_context = 512;
+                bool busy = false, persisted = false;
+                try { eng.configure_runtime(changed, [&] { persisted = true; }); }
+                catch (const InferenceLimitError& error) { busy = error.status == 409; }
+                if (!busy || persisted || eng.runtime_limits().max_context != 256) return fail1f("Active KV lease allowed a runtime reconfiguration");
+                changed = limits; changed.cache_route_epsilon = 0.08;
+                busy = persisted = false;
+                try { eng.configure_runtime(changed, [&] { persisted = true; }); }
+                catch (const InferenceLimitError& error) { busy = error.status == 409; }
+                if (!busy || persisted || eng.configured_runtime_limits().cache_route_epsilon != 0.0 || eng.tier_manager().cache_route_epsilon() != 0.0)
+                    return fail1f("Active inference allowed an approximate routing policy change");
+                busy = false;
+                try { eng.clear_slot(1); } catch (const InferenceLimitError& error) { busy = error.status == 409; }
+                if (!busy) return fail1f("Active KV lease allowed slot deletion");
+            }
+            if (eng.paged_block_stats().active_leases || eng.paged_block_stats().used_blocks)
+                return fail1f("KV lease release leaked pages or admission credits");
+            bool rejected = false;
+            try { auto lease = eng.reserve_cache(2, 1); } catch (const InferenceLimitError& error) { rejected = error.status == 400; }
+            if (!rejected) return fail1f("Configured user slot limit was ignored");
+            auto changed = limits; changed.max_context = 512;
+            try { eng.configure_runtime(changed, [] { throw std::runtime_error("simulated persistence failure"); }); }
+            catch (const std::runtime_error&) {}
+            if (eng.runtime_limits().max_context != 256) return fail1f("Failed config persistence changed effective limits");
+            changed = limits; changed.cache_route_epsilon = 0.08;
+            try { eng.configure_runtime(changed, [] { throw std::runtime_error("simulated routing persistence failure"); }); }
+            catch (const std::runtime_error&) {}
+            if (eng.configured_runtime_limits().cache_route_epsilon != 0.0 || eng.tier_manager().cache_route_epsilon() != 0.0)
+                return fail1f("Failed config persistence changed the routing policy");
+            bool routing_rejected = false;
+            try { auto invalid = limits; invalid.cache_route_epsilon = std::numeric_limits<double>::quiet_NaN(); eng.configure_runtime(invalid); }
+            catch (const InferenceLimitError& error) { routing_rejected = error.status == 400; }
+            if (!routing_rejected) return fail1f("Nonfinite approximate routing epsilon was accepted");
+            eng.configure_runtime(changed);
+            if (eng.tier_manager().cache_route_epsilon() != changed.cache_route_epsilon)
+                return fail1f("Configured routing policy did not reach expert selection");
+            {
+                MoETransformerEngine replacement;
+                if (!replacement.load_model(toy_path, ferr)) return fail1f("Routing inheritance fixture failed to load");
+                replacement.inherit_runtime(eng);
+                if (replacement.configured_runtime_limits().cache_route_epsilon != changed.cache_route_epsilon ||
+                    replacement.tier_manager().cache_route_epsilon() != changed.cache_route_epsilon)
+                    return fail1f("Replacement model lost the explicit approximate routing policy");
+                auto lease = replacement.reserve_cache(0, 1);
+                bool busy = false;
+                try { eng.configure_runtime(limits); }
+                catch (const InferenceLimitError& error) { busy = error.status == 409; }
+                if (!busy) return fail1f("A shared model-generation lease allowed a routing policy switch");
+            }
+            eng.configure_runtime(original);
+            std::cout << " [physical KV pages + pressure + runtime leases ok]";
         }
         {
             // KV compaction keeps sink(4) + most recent tokens, in both
@@ -974,24 +1071,24 @@ bool run_verification_tests() {
             if (c0.empty() || c1.empty()) return fail1f("concurrent slot generations produced no output");
             std::cout << " [slot isolation + concurrent slots ok]";
         }
-        fs::remove_all(dir, fec);
+        fs::remove_all(utf8_path(dir), fec);
         std::cout << " [1f guards ok]";
     }
 
     std::cout << " \033[1;32mPASSED\033[0m (Ref: " << ref_dot << ", Q8: " << q8_dot << ", Q4: " << q4_dot << ", Q6_K: " << q6k_dot << ")\n";
 
     // 2. RMSNorm Math Verification
-    std::cout << "  [2/10] Testing RMSNorm scale and epsilon invariance...";
+    std::cout << "  [2/11] Testing RMSNorm scale and epsilon invariance...";
     std::vector<float> norm_out(K);
     MoETransformerEngine::rms_norm(norm_out.data(), x.data(), nullptr, K, 1e-5f);
     float ss = 0.0f;
     for (float v : norm_out) ss += v * v;
     float out_rms = std::sqrt(ss / static_cast<float>(K));
-    assert(std::fabs(out_rms - 1.0f) < 0.01f);
+    verification_require(std::fabs(out_rms - 1.0f) < 0.01f, "RMSNorm produces unit RMS within tolerance");
     std::cout << " \033[1;32mPASSED\033[0m (Output RMS: " << out_rms << ")\n";
 
     // 3. RoPE 2D Rotation Norm Invariance
-    std::cout << "  [3/10] Testing RoPE rotational embedding preserving vector norm...";
+    std::cout << "  [3/11] Testing RoPE rotational embedding preserving vector norm...";
     std::vector<float> q_test = x;
     std::vector<float> k_test = y;
     float norm_before = 0.0f;
@@ -1000,11 +1097,11 @@ bool run_verification_tests() {
     MoETransformerEngine::apply_rope(q_test.data(), k_test.data(), 4, 2, 32, 32, 12, 10000.0f, 1.0f);
     float norm_after = 0.0f;
     for (float v : q_test) norm_after += v * v;
-    assert(std::fabs(norm_before - norm_after) < 1e-3f);
+    verification_require(std::fabs(norm_before - norm_after) < 1e-3f, "RoPE preserves the vector norm within tolerance");
     std::cout << " \033[1;32mPASSED\033[0m (Norm before: " << norm_before << ", after: " << norm_after << ")\n";
 
     // 4. GGUF v3 Binary Generation & Model Parser
-    std::cout << "  [4/10] Testing GGUF v3 Binary Generation & Model Parser...";
+    std::cout << "  [4/11] Testing GGUF v3 Binary Generation & Model Parser...";
     std::string test_model_path = "test_model_verify.gguf";
     std::string err_msg;
     if (!forge_moe_gguf_model(test_model_path, err_msg)) {
@@ -1017,8 +1114,8 @@ bool run_verification_tests() {
             std::cerr << "Open failed: " << err_msg << "\n";
             return false;
         }
-        assert(mf.format() == "GGUFv3");
-        assert(mf.tensors().size() > 20);
+        verification_require(mf.format() == "GGUFv3", "generated model is parsed as GGUFv3");
+        verification_require(mf.tensors().size() > 20, "generated model exposes the expected tensor inventory");
         std::cout << " \033[1;32mPASSED\033[0m (Parsed " << mf.tensors().size() << " tensors, size: " << mf.file_size() << " bytes)\n";
         mf.close();
     }
@@ -1030,76 +1127,108 @@ bool run_verification_tests() {
         return false;
     }
 
-    std::cout << "  [5/10] Testing Real MoE Forward Pass & SSE Token Generation...";
+    std::cout << "  [5/11] Testing Real MoE Forward Pass & SSE Token Generation...";
     std::string gen_output;
     bool had_reasoning = false;
-    // The toy fixture's pure-greedy path can emit only hidden/stop tokens;
-    // use the chat sampler so this smoke test checks visible decoded output.
-    engine.generate_stream("MoE Architecture", 24, 0, true, {0.0f, 40, 0.9f, 1.1f, 42},
+    MoETransformerEngine::GenerationStats fixture_stats;
+    engine.generate_stream("MoE Architecture", 64, 0, true, {0.0f, 1, 1.0f, 1.0f, 42},
         [&](const std::string& piece, bool is_reasoning, uint32_t, const ProfileSample&) {
             if (is_reasoning) had_reasoning = true;
             gen_output += piece;
             return true;
-        }
+        }, false, false, 2, nullptr, &fixture_stats
     );
-    assert(!gen_output.empty());
+    if (gen_output.empty() || !had_reasoning || fixture_stats.stop_tokens != 1 || fixture_stats.generated_tokens == 0) {
+        std::cerr << "[FAIL] deterministic fixture must generate reasoning/content and reach EOS under unpenalized greedy decoding\n";
+        return false;
+    }
     std::cout << " \033[1;32mPASSED\033[0m (Generated: " << gen_output.substr(0, 24) << "...)\n";
 
     // 6. Multi-Token Prediction (MTP) / Speculative Decoding Verification
-    std::cout << "  [6/10] Testing Multi-Token Prediction (MTP) Speculative Batching & Paged KV-Slots...";
+    std::cout << "  [6/11] Testing Multi-Token Prediction (MTP) Speculative Batching & Paged KV-Slots...";
     std::vector<uint32_t> draft_candidates = {1, 2, 3};
     ProfileSample spec_prof{};
     auto accepted_tokens = engine.verify_speculative_batch(0, draft_candidates, {0.0f, 1, 0.9f, 1.0f, 42}, &spec_prof);
-    assert(!accepted_tokens.empty());
-    // Verify multi-slot allocation and clearing
-    auto& s0 = engine.get_or_create_slot(0);
-    auto& s1 = engine.get_or_create_slot(1);
-    (void)s0; (void)s1;
-    assert(engine.active_slot_count() >= 2);
+    verification_require(!accepted_tokens.empty(), "speculative verification accepts at least one fixture token");
+    const auto active_before = engine.active_slot_count();
+    const auto pages_before = engine.paged_block_stats();
+    const auto slot_zero_history = engine.get_or_create_slot(0).token_history;
+    const auto slot_zero_position = engine.get_or_create_slot(0).seq_pos;
+    auto& lazy_slot = engine.get_or_create_slot(1);
+    verification_require(lazy_slot.seq_pos == 0 && lazy_slot.token_history.empty(), "a new lazy slot has no tokens");
+    verification_require(lazy_slot.pages_allocated() == 0 && lazy_slot.memory_bytes() == 0, "a new lazy slot allocates no KV pages");
+    verification_require(engine.active_slot_count() == active_before, "an empty lazy slot does not consume an active slot");
+    const auto lazy_pages = engine.paged_block_stats();
+    verification_require(lazy_pages.used_blocks == pages_before.used_blocks && lazy_pages.memory_bytes == pages_before.memory_bytes,
+        "empty slot creation preserves the physical KV budget");
     auto slot_list = engine.list_slots();
-    assert(slot_list.size() >= 2);
-    bool cleared_s1 = engine.clear_slot(1);
-    assert(cleared_s1);
+    verification_require(std::any_of(slot_list.begin(), slot_list.end(), [](const auto& slot) {
+        return slot.slot_id == 1 && slot.seq_pos == 0 && slot.pages_allocated == 0 && slot.token_count == 0 && slot.memory_bytes == 0;
+    }), "slot diagnostics include the empty lazy slot without invented usage");
+    const auto slot_logits = engine.forward_token(draft_candidates.front(), 1);
+    verification_require(slot_logits.size() == engine.tokenizer().vocab_size(), "the second slot produces vocabulary logits");
+    verification_require(engine.active_slot_count() == active_before + 1, "the first token activates exactly one additional slot");
+    const auto filled_pages = engine.paged_block_stats();
+    verification_require(filled_pages.used_blocks == pages_before.used_blocks + 1 &&
+        filled_pages.memory_bytes == pages_before.memory_bytes + filled_pages.block_bytes,
+        "the first token allocates exactly one physical KV block");
+    engine.reset_slot(1);
+    verification_require(engine.active_slot_count() == active_before, "resetting a slot releases its active-slot usage");
+    verification_require(lazy_slot.seq_pos == 0 && lazy_slot.token_history.empty() && lazy_slot.pages_allocated() == 0,
+        "resetting a slot releases its tokens and KV pages");
+    const auto reset_pages = engine.paged_block_stats();
+    verification_require(reset_pages.used_blocks == pages_before.used_blocks && reset_pages.memory_bytes == pages_before.memory_bytes &&
+        reset_pages.global_used_blocks == pages_before.global_used_blocks && reset_pages.global_memory_bytes == pages_before.global_memory_bytes,
+        "resetting the second slot restores local and shared KV budgets");
+    verification_require(engine.get_or_create_slot(0).seq_pos == slot_zero_position &&
+        engine.get_or_create_slot(0).token_history == slot_zero_history, "second-slot operations preserve first-slot context");
+    verification_require(engine.clear_slot(1), "clearing the second slot removes its metadata");
+    verification_require(!engine.clear_slot(1), "clearing an already-removed slot reports no removal");
+    slot_list = engine.list_slots();
+    verification_require(std::none_of(slot_list.begin(), slot_list.end(), [](const auto& slot) { return slot.slot_id == 1; }),
+        "cleared slots disappear from diagnostics");
     std::cout << " \033[1;32mPASSED\033[0m (Accepted " << accepted_tokens.size() << " draft tokens, Paged KV-Slots managed)\n";
 
     // 7. LFRU Cache Admission & CACHE_ROUTE Substitution
-    std::cout << "  [7/10] Testing LFRU scoring & CACHE_ROUTE gating substitution...";
+    std::cout << "  [7/11] Testing LFRU scoring & CACHE_ROUTE gating substitution...";
     LFRUTierManager tier;
     tier.init(4, 8, 4, 4, 0.08f);
     float logits[8] = {1.0f, 0.95f, 0.1f, 0.2f, 0.3f, 0.4f, 0.05f, 0.01f};
     auto selected = tier.select_experts_cache_aware(0, logits, 8, 2);
-    assert(selected.size() == 2);
+    verification_require(selected.size() == 2, "cache-aware routing returns the requested two experts");
     std::cout << " \033[1;32mPASSED\033[0m (Selected experts: " << selected[0].expert_idx << ", " << selected[1].expert_idx << ")\n";
 
     // 8. SystemOne Zero-Token Decision Engine
-    std::cout << "  [8/10] Testing SystemOne zero-token categorical evaluation...";
+    std::cout << "  [8/11] Testing SystemOne zero-token categorical evaluation...";
     ProfileSample sys1_prof{};
     auto scores = engine.evaluate_system_one("Financial quarterly revenue grew by 18%.", "Assess revenue growth status:", {"Positive", "Neutral", "Negative"}, &sys1_prof);
-    assert(scores.size() == 3);
-    assert(scores[0].probability > 0.0f);
+    verification_require(scores.size() == 3, "SystemOne returns one score for each requested option");
+    verification_require(scores[0].probability > 0.0f, "SystemOne returns a positive leading probability");
     std::cout << " \033[1;32mPASSED\033[0m (Top choice: " << scores[0].option << ", Prob: " << scores[0].probability << ")\n";
 
     // 9. Neural Latent Synthesizer & Progressive Denoising
-    std::cout << "  [9/10] Testing Neural Latent Synthesizer & Progressive SVG previews...";
+    std::cout << "  [9/11] Testing Neural Latent Synthesizer & Progressive SVG previews...";
     auto img_res = NeuralLatentSynthesizer::generate(engine, "Cortical MoE node", 256, 256, 4, 7.5f, 42);
-    assert(!img_res.previews.empty());
-    assert(!img_res.final_svg_data_uri.empty());
+    verification_require(!img_res.previews.empty(), "procedural SVG demo returns preview frames");
+    verification_require(!img_res.final_svg_data_uri.empty(), "procedural SVG demo returns a final SVG");
     std::cout << " \033[1;32mPASSED\033[0m (Generated " << img_res.previews.size() << " denoise previews in " << img_res.elapsed_ms << " ms)\n";
 
     // 10. Multi-Drive Asynchronous Striping & Vulkan Compute Pipeline Probe
-    std::cout << "  [10/10] Testing Multi-Drive Striping, PILOT I/O & Vulkan Subgroup Probe...";
+    std::cout << "  [10/11] Testing Multi-Drive Striping, PILOT I/O & Vulkan Subgroup Probe...";
     PilotIOEngine pilot;
-    if (pilot.init({test_model_path}, err_msg)) {
-        assert(!pilot.drives().empty());
-        if (pilot.bypass_io_supported()) assert(pilot.direct_dma_active());
+    const bool pilot_initialized = pilot.init({test_model_path}, err_msg);
+    verification_require(pilot_initialized, "PILOT initialization: " + err_msg);
+    {
+        verification_require(!pilot.drives().empty(), "PILOT exposes the opened model drive");
+        if (pilot.bypass_io_supported()) verification_require(pilot.direct_dma_active(), "reported BypassIO support corresponds to active direct DMA");
         std::vector<uint8_t> read_buf(1024);
         bool read_ok = pilot.read_at_offset(0, read_buf.data(), read_buf.size(), 0);
-        assert(read_ok);
+        verification_require(read_ok, "PILOT reads the generated model header");
         (void)read_ok;
         pilot.shutdown();
     }
     const char* glsl = VulkanComputeBackend::get_cooperative_matrix_glsl_source();
-    assert(glsl != nullptr && std::string(glsl).find("cooperative_matrix") != std::string::npos);
+    verification_require(glsl != nullptr && std::string(glsl).find("cooperative_matrix") != std::string::npos, "the Vulkan shader template contains its cooperative-matrix declaration");
     (void)glsl;
     std::string vk_err_test;
     VulkanComputeBackend::instance().init(vk_err_test);
@@ -1207,12 +1336,12 @@ bool run_verification_tests() {
         }
         // --- model-header fixtures (small local files, no downloads) ---
         {
-            fs::path sec_dir = fs::path("models") / "test_security";
+            fs::path sec_dir = utf8_path("models") / "test_security";
             std::error_code fec;
-            fs::create_directories(sec_dir, fec);
+            fs::create_directories(utf8_path(sec_dir), fec);
             auto write_file = [&](const std::string& name, const std::vector<uint8_t>& bytes) {
                 fs::path p = sec_dir / name;
-                std::ofstream f(p, std::ios::binary);
+                std::ofstream f(utf8_path(p), std::ios::binary);
                 f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
                 f.close();
                 return p;
@@ -1259,7 +1388,7 @@ bool run_verification_tests() {
                 check(!validate_model_file(write_file("badhlen.safetensors", b), "badhlen.safetensors", err), "SafeTensors oversized header rejected");
             }
             check(!validate_model_file(sec_dir / "missing.gguf", "missing.gguf", err), "missing model file rejected");
-            fs::remove_all(sec_dir, fec);
+            fs::remove_all(utf8_path(sec_dir), fec);
         }
         // --- sampler / server-config validation ---
         std::string verr;
@@ -1443,10 +1572,10 @@ bool run_verification_tests() {
 
     engine.unload();
     std::error_code ec;
-    fs::remove(test_model_path, ec);
+    fs::remove(utf8_path(test_model_path), ec);
 
     std::cout << "\n\033[1;32m===================================================================\033[0m\n";
-    std::cout << "\033[1;32m  [ALL 11/11 VERIFICATION TESTS PASSED SUCCESSFULLY - ZERO DEFECTS] \033[0m\n";
+    std::cout << "\033[1;32m  [ALL 11/11 NATIVE VERIFICATION GROUPS PASSED] \033[0m\n";
     std::cout << "\033[1;32m===================================================================\033[0m\n\n";
 
     return true;
@@ -1459,27 +1588,27 @@ bool run_setup_wizard() {
 
     std::cout << "1. Environment & Directories Verification:\n";
     std::error_code ec;
-    fs::create_directories("models", ec);
-    fs::create_directories("web/dist", ec);
+    fs::create_directories(utf8_path("models"), ec);
+    fs::create_directories(utf8_path("web/dist"), ec);
     std::cout << "   models/ directory:      \033[1;32mREADY\033[0m\n";
     std::cout << "   web/dist/ directory:    \033[1;32mREADY\033[0m\n";
 
     std::cout << "\n2. Verifying Default Model:\n";
     std::string test_model_path = "models/test_qwen.gguf";
-    if (!fs::exists(test_model_path)) {
+    if (!fs::exists(utf8_path(test_model_path))) {
         std::cout << "   Forging default Qwen2.5-0.5B MoE binary test model... ";
         std::string err_msg;
         bool forge_ok = forge_moe_gguf_model(test_model_path, err_msg);
         std::cout << (forge_ok ? "\033[1;32mDONE\033[0m\n" : "\033[1;31mFAILED\033[0m\n");
     } else {
-        std::cout << "   Default model found:    \033[1;32m" << test_model_path << "\033[0m (" << fs::file_size(test_model_path) << " bytes)\n";
+        std::cout << "   Default model found:    \033[1;32m" << test_model_path << "\033[0m (" << fs::file_size(utf8_path(test_model_path)) << " bytes)\n";
     }
 
     std::cout << "\n3. Hardware Qualification:\n";
     run_hardware_doctor();
 
     std::cout << "4. Generating Configuration (moe_config.json)...\n";
-    std::ofstream ofs("moe_config.json", std::ios::binary);
+    std::ofstream ofs(utf8_path("moe_config.json"), std::ios::binary);
     if (ofs.is_open()) {
         ofs << "{\n"
             << "  \"first_run_completed\": true,\n"
@@ -1497,7 +1626,7 @@ bool run_setup_wizard() {
 
     std::cout << "\n\033[1;32m===================================================================\033[0m\n";
     std::cout << "\033[1;32m  [SUCCESS] MoE ENGINE SETUP COMPLETED SUCCESSFULLY!               \033[0m\n";
-    std::cout << "\033[1;32m  Run 'run_studio.bat' or 'moe_studio.exe' to launch the suite.    \033[0m\n";
+    std::cout << "\033[1;32m  Run 'run_studio.bat' to launch Windows 11 WinUI Studio.          \033[0m\n";
     std::cout << "\033[1;32m===================================================================\033[0m\n\n";
 
     return true;
@@ -1610,7 +1739,7 @@ bool run_systemone_eval(const std::string& model_path) {
     return true;
 }
 
-int main(int argc, char* argv[]) {
+int run_cli(int argc, char** argv) {
     // Smooth CPU inference: if the user did not pin OMP_NUM_THREADS, use all
     // logical cores. A single-thread default leaves ~4× decode throughput on
     // the table on typical cloud VMs (measured Qwen2.5-0.5B Q4_0).
@@ -1634,6 +1763,11 @@ int main(int argc, char* argv[]) {
     }
 
     std::string mode = argv[1];
+
+    if (mode == "--help" || mode == "-h" || mode == "help") {
+        print_usage();
+        return 0;
+    }
 
     if (mode == "setup" || mode == "install") {
         return run_setup_wizard() ? 0 : 1;
@@ -1863,13 +1997,19 @@ int main(int argc, char* argv[]) {
     if (mode == "forge") {
         std::string out_path = (argc > 3 && std::string(argv[2]) == "--out") ? argv[3] : model_path;
         std::cout << "[FORGE] Creating real GGUF v3 MoE model file at: " << out_path << "...\n";
-        fs::create_directories(fs::path(out_path).parent_path());
+        std::error_code directory_error;
+        const auto parent = utf8_path(out_path).parent_path();
+        if (!parent.empty()) fs::create_directories(utf8_path(parent), directory_error);
+        if (directory_error) {
+            std::cerr << "Cannot create model output directory: " << directory_error.message() << "\n";
+            return 1;
+        }
         std::string err;
         if (!forge_moe_gguf_model(out_path, err)) {
             std::cerr << "Error forging model: " << err << "\n";
             return 1;
         }
-        std::cout << "\033[1;32m[SUCCESS] GGUF v3 MoE Model forged successfully (" << fs::file_size(out_path) << " bytes).\033[0m\n";
+        std::cout << "\033[1;32m[SUCCESS] GGUF v3 MoE Model forged successfully (" << fs::file_size(utf8_path(out_path)) << " bytes).\033[0m\n";
         return 0;
     }
 
@@ -2084,7 +2224,7 @@ int main(int argc, char* argv[]) {
             // Default to the repo's usual 0.5B test model when present.
             for (const char* cand : {"models/real/qwen2.5-0.5b-instruct-q4_0.gguf",
                                      "models/qwen2.5-0.5b-instruct-q4_0.gguf"}) {
-                if (fs::exists(cand)) { model_path = cand; break; }
+                if (fs::exists(utf8_path(cand))) { model_path = cand; break; }
             }
             if (model_path.empty()) {
                 std::cerr << "No model given: pass --model <model.gguf>\n";
@@ -2096,24 +2236,54 @@ int main(int argc, char* argv[]) {
 
     if (mode == "studio") {
 #ifdef _WIN32
-        std::cout << "\033[1;36m[STUDIO] Launching native Windows C++ Direct2D App (moe_studio.exe)...\033[0m\n";
-        std::string exe_path = "build/moe_studio.exe";
-        if (!fs::exists(exe_path)) exe_path = "build\\moe_studio.exe";
-        if (!fs::exists(exe_path)) exe_path = "moe_studio.exe";
-        STARTUPINFOA si{};
+        std::vector<wchar_t> module_path(32768);
+        DWORD module_length = GetModuleFileNameW(nullptr, module_path.data(), static_cast<DWORD>(module_path.size()));
+        fs::path engine_directory = module_length ? utf8_path(std::wstring(module_path.data(), module_length)).parent_path() : fs::current_path();
+        fs::path studio;
+        for (const auto& root : {engine_directory, engine_directory.parent_path(), fs::current_path()}) {
+            for (const auto& relative : {L"studio/Jxai.Studio.exe", L"windows-x64/studio/Jxai.Studio.exe", L"build/windows-x64/studio/Jxai.Studio.exe"}) {
+                auto candidate = root / relative;
+                if (fs::is_regular_file(utf8_path(candidate))) { studio = fs::absolute(utf8_path(candidate)); break; }
+            }
+            if (!studio.empty()) break;
+        }
+        if (studio.empty()) {
+            std::cerr << "Windows 11 Studio is missing. Run powershell -File scripts/build_windows.ps1 or extract a complete release zip.\n";
+            return 1;
+        }
+        auto quote_argument = [](const std::wstring& value) {
+            std::wstring quoted = L"\"";
+            size_t backslashes = 0;
+            for (wchar_t character : value) {
+                if (character == L'\\') { ++backslashes; continue; }
+                if (character == L'\"') quoted.append(backslashes * 2 + 1, L'\\');
+                else quoted.append(backslashes, L'\\');
+                backslashes = 0;
+                quoted += character;
+            }
+            quoted.append(backslashes * 2, L'\\');
+            return quoted + L"\"";
+        };
+        std::wstring command = quote_argument(studio.wstring());
+        for (int index = 2; index + 1 < argc; ++index) {
+            std::string flag = argv[index];
+            if (flag != "--model" && flag != "--port") continue;
+            command += L" " + utf8_path(flag).wstring() + L" " + quote_argument(utf8_path(argv[++index]).wstring());
+        }
+        STARTUPINFOW si{};
         si.cb = sizeof(si);
         PROCESS_INFORMATION pi{};
-        if (CreateProcessA(exe_path.c_str(), nullptr, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        if (CreateProcessW(studio.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
-            std::cout << "\033[1;32m[STUDIO] MoE Studio native desktop window launched successfully.\033[0m\n";
+            std::cout << "Windows 11 WinUI Studio launched.\n";
             return 0;
         } else {
-            std::cerr << "Failed to launch " << exe_path << " (Error: " << GetLastError() << ")\n";
+            std::cerr << "Failed to launch " << studio << " (Error: " << GetLastError() << ")\n";
             return 1;
         }
 #else
-        std::cerr << "MoE Studio C++ Direct2D native desktop app is supported on Windows.\n";
+        std::cerr << "JXAI WinUI Studio requires Windows 11. Use jxai_term or the web client on this platform.\n";
         return 1;
 #endif
     }
@@ -2122,7 +2292,7 @@ int main(int argc, char* argv[]) {
     // is only for `moe_engine setup|forge|test`. Launchers already refuse;
     // the binary must match that honesty so a bare `moe_engine serve`
     // cannot pretend a synthetic GGUF is a real backend.
-    if (!fs::exists(model_path)) {
+    if (!fs::exists(utf8_path(model_path))) {
         if (mode == "serve" || mode == "chat" || mode == "bench") {
             std::cerr << "[ERROR] Model file not found: " << model_path << "\n"
                       << "Download one first, e.g.:\n"
@@ -2133,18 +2303,19 @@ int main(int argc, char* argv[]) {
             return 1;
         }
         std::cout << "[NOTE] Model file '" << model_path << "' not found. Automatically forging operational MoE model...\n";
-        if (fs::path(model_path).has_parent_path()) {
-            fs::create_directories(fs::path(model_path).parent_path());
+        if (utf8_path(model_path).has_parent_path()) {
+            fs::create_directories(utf8_path(model_path).parent_path());
         }
         std::string err;
         if (!forge_moe_gguf_model(model_path, err)) {
             std::cerr << "Failed to forge initial model: " << err << "\n";
             return 1;
         }
-        std::cout << "\033[1;32m[MODEL READY] " << model_path << " (" << fs::file_size(model_path) << " bytes)\033[0m\n\n";
+        std::cout << "\033[1;32m[MODEL READY] " << model_path << " (" << fs::file_size(utf8_path(model_path)) << " bytes)\033[0m\n\n";
     }
 
-    MoETransformerEngine engine;
+    auto engine_owner = std::make_shared<MoETransformerEngine>();
+    auto& engine = *engine_owner;
     std::string err_msg;
     LlamaBridge llama_bridge;
     bool use_llama = false;
@@ -2278,7 +2449,7 @@ int main(int argc, char* argv[]) {
         // no API key is refused by HttpServer::start unless
         // --allow-insecure-remote is passed.
         if (!host_from_cli) {
-            std::ifstream cfg_ifs("moe_config.json");
+            std::ifstream cfg_ifs(utf8_path("moe_config.json"));
             if (cfg_ifs.is_open()) {
                 std::string cfg((std::istreambuf_iterator<char>(cfg_ifs)), std::istreambuf_iterator<char>());
                 std::string pat = "\"api_host\"";
@@ -2309,7 +2480,7 @@ int main(int argc, char* argv[]) {
         }
         std::cout << "\n";
 
-        HttpServer server(engine, web_dir);
+        HttpServer server(std::move(engine_owner), web_dir);
         if (use_llama) {
             server.set_llama_upstream(llama_bridge.upstream_host, llama_bridge.upstream_port,
                                       llama_bridge.backend_label, llama_bridge.using_gpu);
@@ -2334,7 +2505,7 @@ int main(int argc, char* argv[]) {
         // 10 minflt, 12 majflt. /proc/self/status: ctxt switches.
         auto read_self_stat = [](long& minflt, long& majflt) {
             minflt = majflt = -1;
-            std::ifstream st("/proc/self/stat");
+            std::ifstream st(utf8_path("/proc/self/stat"));
             if (!st.is_open()) return;
             std::string s; std::getline(st, s);
             std::istringstream iss(s);
@@ -2348,7 +2519,7 @@ int main(int argc, char* argv[]) {
         };
         auto read_ctxt = [](long& vol, long& invol) {
             vol = invol = -1;
-            std::ifstream st("/proc/self/status");
+            std::ifstream st(utf8_path("/proc/self/status"));
             if (!st.is_open()) return;
             std::string line;
             while (std::getline(st, line)) {
@@ -2363,7 +2534,7 @@ int main(int argc, char* argv[]) {
         // estimated). VmRSS is in kB in /proc/self/status.
         auto read_rss_mb = []() -> long {
 #if defined(__linux__)
-            std::ifstream st("/proc/self/status");
+            std::ifstream st(utf8_path("/proc/self/status"));
             std::string line;
             while (std::getline(st, line)) {
                 if (line.rfind("VmRSS:", 0) == 0) return std::stol(line.substr(6)) / 1024;
@@ -2434,7 +2605,7 @@ int main(int argc, char* argv[]) {
 
         std::string loadavg = "?";
         {
-            std::ifstream la("/proc/loadavg");
+            std::ifstream la(utf8_path("/proc/loadavg"));
             if (la.is_open()) std::getline(la, loadavg);
         }
         int omp_threads = 0;
@@ -2505,7 +2676,7 @@ int main(int argc, char* argv[]) {
 #endif
             }
 #endif
-            std::ofstream report(bench_json_path);
+            std::ofstream report(utf8_path(bench_json_path));
             if (!report) { std::cerr << "Cannot write benchmark JSON: " << bench_json_path << '\n'; return 1; }
             report << std::setprecision(10)
                 << "{\"schema_version\":1,\"model\":" << quote(model_path)

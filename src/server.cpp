@@ -1,3 +1,4 @@
+#include "file_utils.h"
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -25,10 +26,15 @@
 #include <iostream>
 #include <sstream>
 #include <thread>
+#include <array>
 #include <functional>
 #include <algorithm>
 #include <filesystem>
+#include <stdexcept>
+#include <string_view>
 #include <chrono>
+#include <ctime>
+#include <iomanip>
 #if defined(_OPENMP)
 #include <omp.h>
 #endif
@@ -36,6 +42,12 @@
 namespace moe {
 
 namespace {
+
+thread_local bool g_response_started = false;
+thread_local bool g_response_sse = false;
+thread_local int g_response_status = 0;
+thread_local bool g_send_failed = false;
+thread_local std::string g_response_error;
 
 template <typename F>
 struct ScopeExit {
@@ -52,6 +64,16 @@ void close_sock(uintptr_t s) {
 }
 
 bool send_all(uintptr_t s, const char* data, size_t len) {
+    if (len >= 5 && std::memcmp(data, "HTTP/", 5) == 0) {
+        g_response_started = true;
+        const auto space = std::string_view(data, len).find(' ');
+        if (space != std::string_view::npos && space + 3 < len &&
+            std::isdigit(static_cast<unsigned char>(data[space + 1])) &&
+            std::isdigit(static_cast<unsigned char>(data[space + 2])) &&
+            std::isdigit(static_cast<unsigned char>(data[space + 3])))
+            g_response_status = (data[space + 1] - '0') * 100 + (data[space + 2] - '0') * 10 + data[space + 3] - '0';
+        g_response_sse = std::string_view(data, len).find("text/event-stream") != std::string_view::npos;
+    }
     size_t sent = 0;
     while (sent < len) {
 #ifdef _WIN32
@@ -59,7 +81,7 @@ bool send_all(uintptr_t s, const char* data, size_t len) {
 #else
         ssize_t n = ::send(static_cast<int>(s), data + sent, len - sent, 0);
 #endif
-        if (n <= 0) return false;
+        if (n <= 0) { g_send_failed = true; return false; }
         sent += static_cast<size_t>(n);
     }
     return true;
@@ -99,8 +121,12 @@ constexpr uint32_t kMaxConcurrentRequests = 64;      // simultaneous connections
 
 bool resolve_under_root(const std::string& root, const std::string& rel,
                         std::string& out) {
-    if (rel.empty()) return false;
-    std::filesystem::path rel_p(rel);
+    if (rel.empty() || rel.find('\0') != std::string::npos || root.find('\0') != std::string::npos ||
+        !valid_utf8(rel) || !valid_utf8(root)) return false;
+#ifdef _WIN32
+    if (rel.find(':') != std::string::npos) return false;
+#endif
+    std::filesystem::path rel_p(utf8_path(rel));
     // Absolute / root-name / has_root_directory means the RHS of path
     // join would replace `root` (classic `//etc/passwd` / `/etc/passwd`
     // escape against `web_root / sub`).
@@ -110,27 +136,119 @@ bool resolve_under_root(const std::string& root, const std::string& rel,
     for (const auto& part : rel_p) {
         if (part == "..") return false;
     }
-    std::filesystem::path root_p = std::filesystem::path(root).lexically_normal();
-    if (root_p.empty()) root_p = ".";
-    // Make root absolute-ish for the prefix check without requiring the
-    // directory to exist on disk (unit tests use synthetic roots).
-    if (!root_p.is_absolute()) {
-        root_p = (std::filesystem::current_path() / root_p).lexically_normal();
+    std::error_code error;
+    const auto absolute_root = std::filesystem::absolute(utf8_path(root), error);
+    if (error) return false;
+    const auto root_p = std::filesystem::weakly_canonical(utf8_path(absolute_root), error);
+    if (error || root_p.empty()) return false;
+    const auto target = std::filesystem::weakly_canonical(utf8_path(root_p / rel_p), error);
+    if (error || target.empty()) return false;
+    auto root_part = root_p.begin();
+    auto target_part = target.begin();
+    for (; root_part != root_p.end(); ++root_part, ++target_part) {
+        if (target_part == target.end() || *root_part != *target_part) return false;
     }
-    std::filesystem::path target = (root_p / rel_p).lexically_normal();
-    auto root_s = root_p.generic_string();
-    auto target_s = target.generic_string();
-    if (root_s.back() != '/') root_s.push_back('/');
-    // Exact root match is not a file; require target to be a strict child.
-    if (target_s.size() <= root_s.size() ||
-        target_s.compare(0, root_s.size(), root_s) != 0) {
-        return false;
-    }
-    out = target.string();
+    if (target_part == target.end()) return false;
+    out = path_utf8(target);
     return true;
 }
 
 namespace {
+
+std::string file_modified_at(const std::string& path) {
+    std::error_code error;
+    const auto file_time = std::filesystem::last_write_time(utf8_path(path), error);
+    if (error) return {};
+    const auto system_time = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+        file_time - std::filesystem::file_time_type::clock::now() + std::chrono::system_clock::now());
+    const std::time_t value = std::chrono::system_clock::to_time_t(system_time);
+    std::tm utc{};
+#ifdef _WIN32
+    if (gmtime_s(&utc, &value) != 0) return {};
+#else
+    if (!gmtime_r(&value, &utc)) return {};
+#endif
+    std::ostringstream result;
+    result << std::put_time(&utc, "%Y-%m-%dT%H:%M:%SZ");
+    return result.str();
+}
+
+std::string model_parameter_size(const ModelFile& model) {
+    uint64_t parameters = 0;
+    for (const auto& name : model.tensor_names()) {
+        const auto* tensor = model.find_tensor(name);
+        if (!tensor) return "unknown";
+        uint64_t tensor_parameters = 1;
+        for (uint32_t dimension = 0; dimension < tensor->n_dims; ++dimension) {
+            if (tensor->dims[dimension] > std::numeric_limits<uint64_t>::max() / tensor_parameters) {
+                return "unknown";
+            }
+            tensor_parameters *= tensor->dims[dimension];
+        }
+        if (tensor_parameters > std::numeric_limits<uint64_t>::max() - parameters) return "unknown";
+        parameters += tensor_parameters;
+    }
+    if (parameters == 0) return "unknown";
+
+    constexpr double thousand = 1000.0;
+    constexpr double million = thousand * thousand;
+    constexpr double billion = million * thousand;
+    constexpr double trillion = billion * thousand;
+    std::ostringstream label;
+    label << std::fixed << std::setprecision(1);
+    if (parameters >= 1000000000000ull) label << parameters / trillion << 'T';
+    else if (parameters >= 1000000000ull) label << parameters / billion << 'B';
+    else if (parameters >= 1000000ull) label << parameters / million << 'M';
+    else if (parameters >= 1000ull) label << parameters / thousand << 'K';
+    else return std::to_string(parameters);
+    return label.str();
+}
+
+const char* gguf_quantization_name(uint32_t file_type) {
+    switch (file_type) {
+        case 0: return "F32";
+        case 1: return "F16";
+        case 2: return "Q4_0";
+        case 3: return "Q4_1";
+        case 4: return "Q4_1_SOME_F16";
+        case 5: return "Q4_2";
+        case 6: return "Q4_3";
+        case 7: return "Q8_0";
+        case 8: return "Q5_0";
+        case 9: return "Q5_1";
+        case 10: return "Q2_K";
+        case 11: return "Q3_K_S";
+        case 12: return "Q3_K_M";
+        case 13: return "Q3_K_L";
+        case 14: return "Q4_K_S";
+        case 15: return "Q4_K_M";
+        case 16: return "Q5_K_S";
+        case 17: return "Q5_K_M";
+        case 18: return "Q6_K";
+        case 19: return "IQ2_XXS";
+        case 20: return "IQ2_XS";
+        case 21: return "Q2_K_S";
+        case 22: return "IQ3_XS";
+        case 23: return "IQ3_XXS";
+        case 24: return "IQ1_S";
+        case 25: return "IQ4_NL";
+        case 26: return "IQ3_S";
+        case 27: return "IQ3_M";
+        case 28: return "IQ2_S";
+        case 29: return "IQ2_M";
+        case 30: return "IQ4_XS";
+        case 31: return "IQ1_M";
+        case 32: return "BF16";
+        case 36: return "TQ1_0";
+        case 37: return "TQ2_0";
+        case 38: return "MXFP4_MOE";
+        case 39: return "NVFP4";
+        case 40: return "Q1_0";
+        case 41: return "Q2_0";
+        case 42: return "F8_E4M3";
+        default: return "unknown";
+    }
+}
 
 std::string json_escape(const std::string& s) {
     std::string out;
@@ -676,6 +794,88 @@ std::string tool_calls_message_json(const std::vector<ParsedToolCall>& calls) {
 // (parse_chat_messages now lives at moe scope, implemented on the strict
 // JSON parser; see below the anonymous namespace.)
 
+std::string serialize_json(const JsonValue& value) {
+    if (value.type == JsonValue::kString) return "\"" + json_escape(value.str) + "\"";
+    if (value.type == JsonValue::kBool) return value.b ? "true" : "false";
+    if (value.type == JsonValue::kNumber) { std::ostringstream out; out << std::setprecision(17) << value.num; return out.str(); }
+    if (value.type == JsonValue::kNull) return "null";
+    std::string out = value.type == JsonValue::kArray ? "[" : "{";
+    if (value.type == JsonValue::kArray) {
+        for (size_t index = 0; index < value.arr.size(); ++index) {
+            if (index) out += ",";
+            out += serialize_json(value.arr[index]);
+        }
+    } else {
+        for (size_t index = 0; index < value.obj.size(); ++index) {
+            if (index) out += ",";
+            out += "\"" + json_escape(value.obj[index].first) + "\":" + serialize_json(value.obj[index].second);
+        }
+    }
+    return out + (value.type == JsonValue::kArray ? "]" : "}");
+}
+
+void set_json_field(JsonValue& object, const std::string& key, const JsonValue& value) {
+    for (auto& entry : object.obj) if (entry.first == key) { entry.second = value; return; }
+    object.obj.emplace_back(key, value);
+}
+
+JsonValue read_native_config() {
+    JsonValue config;
+    config.type = JsonValue::kObject;
+    std::ifstream input(utf8_path("moe_config.json"), std::ios::binary);
+    if (!input) return config;
+    std::string source((std::istreambuf_iterator<char>(input)), {});
+    if (!json_parse_value(source, config) || config.type != JsonValue::kObject)
+        throw InferenceLimitError(400, "invalid_config", "moe_config.json must contain a valid JSON object.");
+    return config;
+}
+
+uint64_t config_integer(const JsonValue& config, const std::string& key, uint64_t fallback, uint64_t minimum, uint64_t maximum) {
+    const auto* value = config.find(key);
+    if (!value) return fallback;
+    if (value->type != JsonValue::kNumber || !std::isfinite(value->num) || value->num < minimum ||
+        value->num > maximum || std::floor(value->num) != value->num)
+        throw InferenceLimitError(400, "invalid_parameter", key + " must be an integer in [" + std::to_string(minimum) + ", " + std::to_string(maximum) + "].");
+    return static_cast<uint64_t>(value->num);
+}
+
+RuntimeLimits parse_runtime_limits(const JsonValue& config, RuntimeLimits defaults) {
+    defaults.inference_queue_capacity = static_cast<uint32_t>(config_integer(config, "inference_queue_capacity", defaults.inference_queue_capacity, 1, 4096));
+    defaults.paged_attention_blocks = static_cast<uint32_t>(config_integer(config, "paged_attention_blocks", defaults.paged_attention_blocks, 1, 65536));
+    defaults.active_slots = static_cast<uint32_t>(config_integer(config, "active_slots", defaults.active_slots, 1, 64));
+    defaults.max_context = static_cast<uint32_t>(config_integer(config, "max_context", defaults.max_context, 256, 262144));
+    defaults.kv_cache_memory_bytes = config_integer(config, "kv_cache_memory_mb", defaults.kv_cache_memory_bytes >> 20, 1, 1048576) << 20;
+    if (const auto* epsilon = config.find("cache_route_epsilon")) {
+        if (epsilon->type != JsonValue::kNumber || !std::isfinite(epsilon->num) || epsilon->num < 0.0)
+            throw InferenceLimitError(400, "invalid_parameter", "cache_route_epsilon must be a finite number >= 0; nonzero values enable approximate MoE routing.");
+        defaults.cache_route_epsilon = epsilon->num;
+    }
+    return defaults;
+}
+
+std::string runtime_limits_json(const RuntimeLimits& limits) {
+    std::ostringstream out;
+    out << "{\"allocation\":\"paged_fp16\",\"block_size_tokens\":" << KV_BLOCK_TOKENS
+        << ",\"active_slots\":" << limits.active_slots << ",\"max_context\":" << limits.max_context
+        << ",\"paged_attention_blocks\":" << limits.paged_attention_blocks
+        << ",\"inference_queue_capacity\":" << limits.inference_queue_capacity
+        << ",\"kv_cache_memory_mb\":" << (limits.kv_cache_memory_bytes >> 20)
+        << ",\"kv_cache_memory_bytes\":" << limits.kv_cache_memory_bytes
+        << ",\"cache_route_epsilon\":" << std::setprecision(17) << limits.cache_route_epsilon << "}";
+    return out.str();
+}
+
+std::string scheduler_json(const InferenceScheduler::Snapshot& stats) {
+    std::ostringstream out;
+    out << "{\"policy\":\"fifo_forward_steps\",\"scope\":\"native_engine_generations\",\"max_active\":1"
+        << ",\"queue_capacity\":" << stats.queue_capacity << ",\"queued\":" << stats.queued
+        << ",\"active\":" << (stats.active ? "true" : "false") << ",\"max_queued\":" << stats.max_queued
+        << ",\"admitted\":" << stats.admitted << ",\"cancelled_waiters\":" << stats.cancelled_waiters
+        << ",\"rejected\":" << stats.rejected << ",\"total_wait_ms\":" << stats.total_wait_ms
+        << ",\"max_wait_ms\":" << stats.max_wait_ms << "}";
+    return out.str();
+}
+
 // Build the generation prompt for a chat request, using the SAME shared
 // helper as CLI chat (generate_stream): the GGUF tokenizer.chat_template
 // wins, otherwise a per-architecture fallback template.
@@ -741,6 +941,7 @@ std::string cors_response_header() {
 }
 
 void send_http_json(uintptr_t sock, int status_code, const std::string& status_text, const std::string& json_body) {
+    if (status_code >= 400) g_response_error = extract_json_string(json_body, "error", "request_failed");
     std::ostringstream hdr;
     hdr << "HTTP/1.1 " << status_code << " " << status_text << "\r\n"
         << "Content-Type: application/json; charset=utf-8\r\n"
@@ -760,7 +961,7 @@ void send_http_json(uintptr_t sock, int status_code, const std::string& status_t
 // Read one string field from moe_config.json in the working directory.
 // Returns `def` when the file is missing or the field is absent.
 std::string read_config_string(const std::string& key, const std::string& def = "") {
-    std::ifstream ifs("moe_config.json");
+    std::ifstream ifs(utf8_path("moe_config.json"));
     if (!ifs.is_open()) return def;
     std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
     return extract_json_string(content, key, def);
@@ -1045,10 +1246,17 @@ bool validate_server_config(int paged_blocks, int active_slots, int max_context,
 }
 
 HttpServer::HttpServer(MoETransformerEngine& engine, const std::string& web_root)
-    : engine_(engine), web_root_(web_root) {}
+    : HttpServer(std::shared_ptr<MoETransformerEngine>(&engine, [](MoETransformerEngine*) {}), web_root) {}
+
+HttpServer::HttpServer(std::shared_ptr<MoETransformerEngine> engine, const std::string& web_root)
+    : engine_(std::move(engine)), web_root_(web_root) {
+    if (!engine_.load()) throw std::invalid_argument("An engine instance is required");
+}
 
 HttpServer::~HttpServer() {
     stop();
+    std::unique_lock<std::mutex> lock(workers_mutex_);
+    workers_cv_.wait(lock, [this] { return active_requests_.load() == 0; });
 }
 
 void HttpServer::set_llama_upstream(const std::string& host, uint16_t port,
@@ -1060,7 +1268,7 @@ void HttpServer::set_llama_upstream(const std::string& host, uint16_t port,
     llama_using_gpu_ = using_gpu;
 }
 
-std::shared_ptr<HttpServer::RequestState> HttpServer::register_request(const std::string& requested_id) {
+std::shared_ptr<HttpServer::RequestState> HttpServer::register_request(const std::string& requested_id, uintptr_t socket) {
     std::lock_guard<std::mutex> lock(requests_mutex_);
     const auto now = std::chrono::steady_clock::now();
     for (auto it = requests_.begin(); it != requests_.end();) {
@@ -1084,6 +1292,8 @@ std::shared_ptr<HttpServer::RequestState> HttpServer::register_request(const std
 
     auto request = std::make_shared<RequestState>();
     request->id = id;
+    request->socket = socket;
+    if (!running_.load()) request->cancel();
     request->started_at = now;
     requests_[id] = request;
 
@@ -1121,10 +1331,15 @@ void HttpServer::update_request_progress(const std::shared_ptr<RequestState>& re
 void HttpServer::finish_request(const std::shared_ptr<RequestState>& request) {
     if (!request) return;
     std::lock_guard<std::mutex> lock(request->mutex);
+    request->watch_disconnect = false;
+    request->accepting_cancellation = false;
+    if (g_send_failed) request->cancel();
+    request->http_status = g_response_status;
+    request->error = g_response_error;
     if (request->status == "running") {
-        request->status = request->cancel_requested.load() ? "cancelled" : "completed";
-        if (request->status == "cancelled") request->phase = "cancelled";
-        else request->phase = "completed";
+        request->status = request->cancel_requested.load() ? "cancelled" :
+            (g_response_status >= 400 || !g_response_error.empty() ? "failed" : "completed");
+        request->phase = request->status;
     }
 }
 
@@ -1211,8 +1426,41 @@ bool HttpServer::proxy_to_llama(uintptr_t client_sock, const std::string& method
     return true;
 }
 
+void HttpServer::monitor_cancellation(std::stop_token stop) {
+    while (!stop.stop_requested()) {
+        std::array<std::shared_ptr<RequestState>, 512> active;
+        size_t count = 0;
+        {
+            std::lock_guard<std::mutex> lock(requests_mutex_);
+            for (const auto& entry : requests_) {
+                if (count < active.size()) active[count++] = entry.second;
+            }
+        }
+        for (size_t index = 0; index < count; ++index) {
+            if (stop.stop_requested()) return;
+            const auto& request = active[index];
+            std::lock_guard<std::mutex> lock(request->mutex);
+            if (request->status == "running" && request->watch_disconnect &&
+                !request->cancel_requested.load() && peer_disconnected(request->socket)) request->cancel();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+}
+
 void HttpServer::stop() {
+    std::lock_guard<std::mutex> stop_lock(stop_mutex_);
     running_ = false;
+    {
+        std::lock_guard<std::mutex> lock(requests_mutex_);
+        for (const auto& entry : requests_) {
+            std::lock_guard<std::mutex> state_lock(entry.second->mutex);
+            if (entry.second->status == "running" && entry.second->accepting_cancellation) entry.second->cancel();
+        }
+    }
+    if (cancellation_monitor_.joinable()) {
+        cancellation_monitor_.request_stop();
+        cancellation_monitor_.join();
+    }
     if (listen_sock_ != ~static_cast<uintptr_t>(0)) {
 #ifndef _WIN32
         // shutdown() wakes a thread blocked in accept(); close() alone
@@ -1232,6 +1480,13 @@ bool HttpServer::start(uint16_t port, std::string& err_msg,
     port_ = port;
     host_ = host;
     api_key_ = resolve_api_key();
+    {
+        const auto initial_engine = engine_.load();
+        if (initial_engine->is_loaded()) {
+            try { initial_engine->configure_runtime(parse_runtime_limits(read_native_config(), initial_engine->configured_runtime_limits())); }
+            catch (const std::exception& error) { err_msg = std::string("Invalid native runtime configuration: ") + error.what(); return false; }
+        }
+    }
 #ifndef _WIN32
     // A client hanging up mid-stream used to kill the whole engine with
     // SIGPIPE (exit 141): send() on a closed socket raises SIGPIPE by
@@ -1329,12 +1584,21 @@ bool HttpServer::start(uint16_t port, std::string& err_msg,
         return false;
     }
 
-    running_ = true;
+    const auto listener = listen_sock_;
+    try {
+        std::lock_guard<std::mutex> stop_lock(stop_mutex_);
+        running_ = true;
+        cancellation_monitor_ = std::jthread([this](std::stop_token stop) { monitor_cancellation(stop); });
+    } catch (const std::exception&) {
+        err_msg = "Failed to start the request cancellation monitor.";
+        stop();
+        return false;
+    }
     while (running_) {
         sockaddr_in client_addr{};
 #ifdef _WIN32
         int client_len = sizeof(client_addr);
-        SOCKET cs = ::accept(static_cast<SOCKET>(listen_sock_), reinterpret_cast<sockaddr*>(&client_addr), &client_len);
+        SOCKET cs = ::accept(static_cast<SOCKET>(listener), reinterpret_cast<sockaddr*>(&client_addr), &client_len);
         if (cs == INVALID_SOCKET) {
             if (!running_) break;
             continue;
@@ -1342,7 +1606,7 @@ bool HttpServer::start(uint16_t port, std::string& err_msg,
         uintptr_t client_sock = static_cast<uintptr_t>(cs);
 #else
         socklen_t client_len = sizeof(client_addr);
-        int cs = ::accept(static_cast<int>(listen_sock_), reinterpret_cast<sockaddr*>(&client_addr), &client_len);
+        int cs = ::accept(static_cast<int>(listener), reinterpret_cast<sockaddr*>(&client_addr), &client_len);
         if (cs < 0) {
             if (!running_) break;
             continue;
@@ -1360,23 +1624,75 @@ bool HttpServer::start(uint16_t port, std::string& err_msg,
         }
         try {
             std::thread([this, client_sock]() {
-                handle_client(client_sock);
+                try {
+                    handle_client(client_sock);
+                } catch (const std::exception& error) {
+                    std::cerr << "[HTTP] Request failed: " << error.what() << "\n";
+                } catch (...) {
+                    std::cerr << "[HTTP] Request failed with an unknown exception\n";
+                }
             }).detach();
         } catch (...) {
+            std::lock_guard<std::mutex> lock(workers_mutex_);
             active_requests_--;
+            workers_cv_.notify_all();
             close_sock(client_sock);
         }
     }
 
+    std::unique_lock<std::mutex> lock(workers_mutex_);
+    workers_cv_.wait(lock, [this] { return active_requests_.load() == 0; });
     return true;
 }
 
 void HttpServer::handle_client(uintptr_t client_sock) {
     struct Guard {
         std::atomic<uint32_t>& cnt;
+        std::mutex& mutex;
+        std::condition_variable& cv;
         uintptr_t s;
-        ~Guard() { cnt--; close_sock(s); }
-    } guard{active_requests_, client_sock};
+        ~Guard() {
+            close_sock(s);
+            std::lock_guard<std::mutex> lock(mutex);
+            cnt--;
+            cv.notify_all();
+        }
+    } guard{active_requests_, workers_mutex_, workers_cv_, client_sock};
+
+    g_response_started = false;
+    g_response_sse = false;
+    g_response_status = 0;
+    g_send_failed = false;
+    g_response_error.clear();
+    std::shared_ptr<RequestState> request_state;
+    ScopeExit request_finalizer{[this, &request_state] { finish_request(request_state); }};
+    auto send_error = [&](int status, const std::string& code, const std::string& message) {
+        g_response_error = code;
+        const auto body = "{\"error\":\"" + json_escape(code) + "\",\"message\":\"" + json_escape(message) + "\"}";
+        if (!g_response_started) {
+            const char* reason = status == 400 ? "Bad Request" : status == 409 ? "Conflict" : status == 500 ? "Internal Server Error" : "Service Unavailable";
+            send_http_json(client_sock, status, reason, body);
+        } else if (g_response_sse) {
+            const auto event = "data: " + body + "\n\ndata: [DONE]\n\n";
+            send_all(client_sock, event.data(), event.size());
+        }
+    };
+    try {
+        process_client(client_sock, request_state);
+    } catch (const InferenceLimitError& error) {
+        if (error.code == "request_cancelled" && request_state) request_state->cancel();
+        send_error(error.status, error.code, error.what());
+    } catch (const std::bad_alloc&) {
+        send_error(503, "allocation_failed", "The host could not allocate inference memory.");
+    } catch (const std::exception& error) {
+        std::cerr << "[HTTP] Request failed: " << error.what() << "\n";
+        send_error(500, "inference_failed", "The request could not be completed.");
+    } catch (...) {
+        send_error(500, "inference_failed", "The request could not be completed.");
+    }
+}
+
+void HttpServer::process_client(uintptr_t client_sock, std::shared_ptr<RequestState>& request_state) {
 
 #ifdef _WIN32
     DWORD rcv_timeout_ms = 5000;
@@ -1398,6 +1714,7 @@ void HttpServer::handle_client(uintptr_t client_sock) {
     bool body_too_large = false;
     bool bad_length = false;
     bool has_transfer_encoding = false;
+    bool bad_headers = false;
 
     while (true) {
 #ifdef _WIN32
@@ -1419,32 +1736,49 @@ void HttpServer::handle_client(uintptr_t client_sock) {
                 // throws std::invalid_argument on "Content-Length: abc" —
                 // an uncaught throw in a detached thread terminates the
                 // whole process. Duplicate / chunked framing is rejected.
-                std::string lower_h = headers;
-                std::transform(lower_h.begin(), lower_h.end(), lower_h.begin(),
-                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                if (lower_h.find("transfer-encoding:") != std::string::npos) {
-                    has_transfer_encoding = true;
-                }
-                size_t cl = lower_h.find("content-length:");
-                if (cl != std::string::npos) {
-                    if (lower_h.find("content-length:", cl + 15) != std::string::npos) {
-                        bad_length = true;
-                    } else {
-                        size_t vstart = cl + 15;
-                        while (vstart < lower_h.size() && (lower_h[vstart] == ' ' || lower_h[vstart] == '\t')) ++vstart;
-                        size_t vend = vstart;
-                        while (vend < lower_h.size() && std::isdigit(static_cast<unsigned char>(lower_h[vend]))) ++vend;
-                        if (vend == vstart) {
+                std::unordered_map<std::string, size_t> seen_headers;
+                size_t line_start = headers.find("\r\n");
+                if (line_start != std::string::npos) line_start += 2;
+                while (line_start != std::string::npos && line_start < headers.size()) {
+                    const size_t line_end = headers.find("\r\n", line_start);
+                    const std::string line = headers.substr(line_start,
+                        line_end == std::string::npos ? std::string::npos : line_end - line_start);
+                    const size_t colon = line.find(':');
+                    if (colon == 0 || colon == std::string::npos) {
+                        bad_headers = true;
+                        break;
+                    }
+                    std::string name = line.substr(0, colon);
+                    if (!std::all_of(name.begin(), name.end(), [](unsigned char value) {
+                        return std::isalnum(value) || std::string("!#$%&'*+-.^_`|~").find(value) != std::string::npos;
+                    })) bad_headers = true;
+                    std::transform(name.begin(), name.end(), name.begin(),
+                                   [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
+                    const size_t count = ++seen_headers[name];
+                    if (count > 1 && (name == "host" || name == "origin" || name == "authorization" ||
+                                     name == "x-api-key" || name == "content-type")) bad_headers = true;
+                    std::string value = line.substr(colon + 1);
+                    const size_t first = value.find_first_not_of(" \t");
+                    value = first == std::string::npos ? "" : value.substr(first);
+                    while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) value.pop_back();
+                    if (std::any_of(value.begin(), value.end(), [](unsigned char character) {
+                        return (character < 32 && character != '\t') || character == 127;
+                    })) bad_headers = true;
+                    if (name == "transfer-encoding") has_transfer_encoding = true;
+                    if (name == "content-length") {
+                        if (count > 1 || value.empty() || !std::all_of(value.begin(), value.end(),
+                            [](unsigned char character) { return character >= '0' && character <= '9'; })) {
                             bad_length = true;
                         } else {
                             try {
-                                content_len = std::stoull(lower_h.substr(vstart, vend - vstart));
+                                content_len = std::stoull(value);
                             } catch (...) {
                                 bad_length = true;
                             }
                             if (content_len > kMaxBodyBytes) body_too_large = true;
                         }
                     }
+                    line_start = line_end == std::string::npos ? line_end : line_end + 2;
                 }
             }
         }
@@ -1462,6 +1796,10 @@ void HttpServer::handle_client(uintptr_t client_sock) {
         return;
     }
     if (req.empty() || header_end == std::string::npos) return;
+    if (bad_headers) {
+        send_http_json(client_sock, 400, "Bad Request", "{\"error\":\"invalid_headers\"}");
+        return;
+    }
     if (has_transfer_encoding) {
         send_http_json(client_sock, 400, "Bad Request",
                        "{\"error\":\"unsupported_transfer_encoding\",\"message\":\"Transfer-Encoding is not supported; send a Content-Length body.\"}");
@@ -1506,7 +1844,25 @@ void HttpServer::handle_client(uintptr_t client_sock) {
     // Access-Control-Allow-Origin header; that is the default policy.
     {
         std::string headers = req.substr(0, header_end);
-        g_allowed_origin = cors_allowed_origin(header_value(headers, "Origin"), cors_origins_);
+        std::string authority = header_value(headers, "Host");
+        std::transform(authority.begin(), authority.end(), authority.begin(),
+                       [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
+        if (is_loopback_host(host_)) {
+            const std::string suffix = ":" + std::to_string(port_);
+            const bool valid_host = authority == "localhost" || authority == "127.0.0.1" || authority == "[::1]" ||
+                authority == "localhost" + suffix || authority == "127.0.0.1" + suffix || authority == "[::1]" + suffix;
+            if (!valid_host) {
+                send_http_json(client_sock, 403, "Forbidden", "{\"error\":\"invalid_host\"}");
+                return;
+            }
+        }
+        const std::string origin = header_value(headers, "Origin");
+        g_allowed_origin = cors_allowed_origin(origin, cors_origins_);
+        if (!origin.empty() && g_allowed_origin.empty() && origin != "http://" + authority) {
+            send_http_json(client_sock, 403, "Forbidden",
+                           "{\"error\":\"cors_forbidden\",\"message\":\"This origin is not allowed to call this server.\"}");
+            return;
+        }
         std::string requested_id = header_value(headers, "X-Request-ID");
         const bool valid_id = !requested_id.empty() && requested_id.size() <= 64 &&
             std::all_of(requested_id.begin(), requested_id.end(), [](unsigned char c) {
@@ -1514,16 +1870,43 @@ void HttpServer::handle_client(uintptr_t client_sock) {
             });
         g_request_id = valid_id ? requested_id : "jxai-" + std::to_string(now_us());
     }
-    auto request_state = register_request(g_request_id);
+    request_state = register_request(g_request_id, client_sock);
     g_request_id = request_state->id;
-    ScopeExit request_finalizer{[this, request_state] { finish_request(request_state); }};
+    const auto cancellation = request_state->cancellation.get_token();
+    auto run_inference = [&](auto&& action) -> decltype(auto) {
+        {
+            std::lock_guard<std::mutex> lock(request_state->mutex);
+            request_state->watch_disconnect = true;
+        }
+        ScopeExit stop_watching{[&] {
+            std::lock_guard<std::mutex> lock(request_state->mutex);
+            request_state->watch_disconnect = false;
+        }};
+        try {
+            throw_if_cancelled(cancellation);
+            return action();
+        } catch (const InferenceCancelled&) {
+            request_state->cancel();
+            throw;
+        }
+    };
+    auto finish_inference = [&] {
+        std::lock_guard<std::mutex> lock(request_state->mutex);
+        throw_if_cancelled(cancellation);
+        request_state->accepting_cancellation = false;
+    };
+    auto send_request_data = [&](const char* data, size_t size) {
+        const bool sent = send_all(client_sock, data, size);
+        if (!sent) request_state->cancel();
+        return sent;
+    };
     auto generation_control = [this, client_sock, request_state](const char* phase,
                                                                  uint32_t completed,
                                                                  uint32_t total) {
         if (request_state->cancel_requested.load()) return false;
         update_request_progress(request_state, phase, completed, total);
         if (peer_disconnected(client_sock)) {
-            request_state->cancel_requested = true;
+            request_state->cancel();
             return false;
         }
         return true;
@@ -1533,13 +1916,6 @@ void HttpServer::handle_client(uintptr_t client_sock) {
         // Preflight: only allowed origins get the CORS headers. A
         // disallowed origin gets a plain 403 (no ACAO), so the browser
         // blocks the cross-origin call.
-        std::string headers = req.substr(0, header_end);
-        std::string origin = header_value(headers, "Origin");
-        if (!origin.empty() && g_allowed_origin.empty()) {
-            send_http_json(client_sock, 403, "Forbidden",
-                           "{\"error\":\"cors_forbidden\",\"message\":\"This origin is not allowed to call this server.\"}");
-            return;
-        }
         std::ostringstream hdr;
         hdr << "HTTP/1.1 200 OK\r\n"
             << cors_response_header()
@@ -1572,6 +1948,19 @@ void HttpServer::handle_client(uintptr_t client_sock) {
     // structured 400 here, before any handler's field extractors run, so
     // truncated or hostile bodies can never produce a half-parsed request.
     // (An empty body is allowed: handlers treat missing fields as absent.)
+    if ((method == "POST" || method == "DELETE") && !body.empty()) {
+        std::string content_type = header_value(req.substr(0, header_end), "Content-Type");
+        const size_t separator = content_type.find(';');
+        if (separator != std::string::npos) content_type.resize(separator);
+        while (!content_type.empty() && std::isspace(static_cast<unsigned char>(content_type.back()))) content_type.pop_back();
+        std::transform(content_type.begin(), content_type.end(), content_type.begin(),
+                       [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
+        if (content_type != "application/json") {
+            send_http_json(client_sock, 415, "Unsupported Media Type",
+                           "{\"error\":\"unsupported_media_type\",\"message\":\"Send JSON bodies with Content-Type: application/json.\"}");
+            return;
+        }
+    }
     if ((method == "POST" || method == "DELETE") && !body.empty() &&
         !json_is_valid_object(body)) {
         send_http_json(client_sock, 400, "Bad Request",
@@ -1602,14 +1991,16 @@ void HttpServer::handle_client(uintptr_t client_sock) {
         }
         if (method == "DELETE") {
             bool running = false;
+            bool requested = false;
             {
                 std::lock_guard<std::mutex> lock(target->mutex);
-                running = target->status == "running";
-                if (running) target->cancel_requested = true;
+                running = target->status == "running" && target->accepting_cancellation;
+                if (running) target->cancel();
+                requested = target->cancel_requested.load();
             }
             send_http_json(client_sock, running ? 202 : 200, running ? "Accepted" : "OK",
                            std::string("{\"id\":\"") + json_escape(target_id) +
-                           "\",\"cancel_requested\":" + (running ? "true" : "false") + "}");
+                           "\",\"cancel_requested\":" + (requested ? "true" : "false") + "}");
             return;
         }
         if (method == "GET") {
@@ -1623,12 +2014,25 @@ void HttpServer::handle_client(uintptr_t client_sock) {
                << "\",\"completed\":" << target->completed
                << ",\"total\":" << target->total
                << ",\"cancel_requested\":" << (target->cancel_requested.load() ? "true" : "false")
+               << ",\"cancellable\":" << (target->accepting_cancellation ? "true" : "false")
+               << ",\"http_status\":" << target->http_status
+               << ",\"error\":\"" << json_escape(target->error) << "\""
                << ",\"elapsed_ms\":" << elapsed << "}";
             send_http_json(client_sock, 200, "OK", js.str());
             return;
         }
         send_http_json(client_sock, 405, "Method Not Allowed",
                        "{\"error\":\"method_not_allowed\",\"message\":\"Use GET to inspect or DELETE to cancel a request.\"}");
+        return;
+    }
+
+    const auto engine_snapshot = engine_.load();
+    auto& engine = *engine_snapshot;
+
+    if (method == "GET" && (path == "/v1/scheduler" || path == "/api/scheduler")) {
+        if (!llama_upstream_host_.empty())
+            throw InferenceLimitError(501, "upstream_scheduler_unavailable", "The native forward scheduler does not control the external llama-server backend.");
+        send_http_json(client_sock, 200, "OK", scheduler_json(engine.scheduler_stats()));
         return;
     }
 
@@ -1671,7 +2075,7 @@ void HttpServer::handle_client(uintptr_t client_sock) {
         }
         // Native-only APIs need a loaded moe_engine. Chat + /v1/models already
         // went through the proxy above; leave static UI routes alone.
-        if (!engine_.is_loaded()) {
+        if (!engine.is_loaded()) {
             const bool native_api =
                 path == "/api/tags" || path == "/profile" || path == "/experts" ||
                 path == "/models" || path.starts_with("/models/") ||
@@ -1686,11 +2090,20 @@ void HttpServer::handle_client(uintptr_t client_sock) {
         }
     }
 
+    if (!engine.is_loaded() && (path == "/health" ||
+        path == "/v1/embeddings" || path == "/v1/systemone" ||
+        path == "/v1/images/generations" || path == "/v1/chat/completions" ||
+        path == "/v1/completions" || path == "/api/chat" || path == "/api/generate")) {
+        send_http_json(client_sock, 503, "Service Unavailable",
+                       "{\"status\":\"unavailable\",\"error\":\"model_not_loaded\"}");
+        return;
+    }
+
     // ------------------------------------------------------------------------
     // 0a. GET /v1/models & GET /models (OpenAI Standard Model Discovery)
     // ------------------------------------------------------------------------
     if (method == "GET" && (path == "/v1/models" || path == "/models" || path.starts_with("/v1/models/") || path.starts_with("/models/"))) {
-        const auto& hp = engine_.hparams();
+        const auto& hp = engine.hparams();
         const std::string mname = hp.model_name.empty() ? "qwen2.5-0.5b-instruct" : hp.model_name;
 
         if ((path.starts_with("/v1/models/") && path.size() > 11) || (path.starts_with("/models/") && path.size() > 8)) {
@@ -1708,7 +2121,7 @@ void HttpServer::handle_client(uintptr_t client_sock) {
             return;
         }
 
-        const std::string active_path = engine_.model_file().path();
+        const std::string active_path = engine.model_file().path();
         std::ostringstream js;
         js << "{"
            << "\"object\":\"list\","
@@ -1719,7 +2132,7 @@ void HttpServer::handle_client(uintptr_t client_sock) {
            << "\"created\":1730000000,"
            << "\"owned_by\":\"moe-engine\","
            << "\"path\":\"" << json_escape(active_path) << "\","
-           << "\"size\":" << engine_.model_file().file_size() << ","
+           << "\"size\":" << engine.model_file().total_file_size() << ","
            << "\"active\":true,"
            << "\"permission\":[],"
            << "\"root\":\"" << json_escape(mname) << "\","
@@ -1728,15 +2141,16 @@ void HttpServer::handle_client(uintptr_t client_sock) {
 
         // Discover local .gguf / .safetensors under models/ (incl. models/real/).
         std::error_code ec;
-        if (std::filesystem::exists("models", ec) && std::filesystem::is_directory("models", ec)) {
-            for (const auto& entry : std::filesystem::recursive_directory_iterator("models", ec)) {
+        if (std::filesystem::exists(utf8_path("models"), ec) && std::filesystem::is_directory(utf8_path("models"), ec)) {
+            for (const auto& entry : std::filesystem::recursive_directory_iterator(utf8_path("models"), ec)) {
                 if (!entry.is_regular_file(ec)) continue;
-                std::string ext = entry.path().extension().string();
+                std::string ext = path_utf8(entry.path().extension());
                 if (ext != ".gguf" && ext != ".safetensors") continue;
-                std::string rel_path = entry.path().generic_string();
+                std::string rel_path = path_utf8(entry.path().lexically_relative(utf8_path(".")));
+                std::replace(rel_path.begin(), rel_path.end(), '\\', '/');
                 // Normalize leading "./"
                 if (rel_path.rfind("./", 0) == 0) rel_path.erase(0, 2);
-                std::string fname = entry.path().filename().string();
+                std::string fname = path_utf8(entry.path().filename());
                 bool is_curr = (active_path == rel_path || active_path.ends_with(fname) ||
                                 active_path.ends_with(rel_path));
                 uint64_t fsize = entry.file_size(ec);
@@ -1779,14 +2193,29 @@ void HttpServer::handle_client(uintptr_t client_sock) {
             return;
         }
         model_path = resolved;
-        std::string err_msg;
-        if (!engine_.load_model(model_path, err_msg)) {
-            std::ostringstream err_js;
-            err_js << "{\"status\":\"error\",\"error\":\"" << json_escape(err_msg) << "\"}";
-            send_http_json(client_sock, 400, "Bad Request", err_js.str());
+        std::unique_lock<std::mutex> load_lock(model_load_mutex_, std::try_to_lock);
+        if (!load_lock.owns_lock()) {
+            send_http_json(client_sock, 409, "Conflict", "{\"error\":\"model_load_in_progress\"}");
             return;
         }
-        const auto& hp = engine_.hparams();
+        auto candidate = std::make_shared<MoETransformerEngine>();
+        std::string err_msg;
+        try {
+            if (!candidate->load_model(model_path, err_msg)) {
+                std::ostringstream err_js;
+                err_js << "{\"status\":\"error\",\"error\":\"" << json_escape(err_msg) << "\"}";
+                send_http_json(client_sock, 400, "Bad Request", err_js.str());
+                return;
+            }
+        } catch (const std::exception&) {
+            send_http_json(client_sock, 503, "Service Unavailable",
+                           "{\"error\":\"model_load_failed\",\"message\":\"Unable to prepare the replacement model; the active model is unchanged.\"}");
+            return;
+        }
+        const auto previous = engine_.load();
+        candidate->inherit_runtime(*previous);
+        engine_.store(candidate);
+        const auto& hp = candidate->hparams();
         std::ostringstream js;
         js << "{"
            << "\"status\":\"ok\","
@@ -1849,29 +2278,57 @@ void HttpServer::handle_client(uintptr_t client_sock) {
     // 0a-4. POST /v1/embeddings (OpenAI-Compatible Mean-Pooled Hidden Embeddings)
     // ------------------------------------------------------------------------
     if (method == "POST" && path == "/v1/embeddings") {
-        std::string input_text = extract_json_string(body, "input", "");
-        if (input_text.empty()) {
-            auto arr = extract_json_string_array(body, "input");
-            if (!arr.empty()) input_text = arr[0];
+        JsonValue parsed;
+        json_parse_value(body, parsed);
+        const JsonValue* input = parsed.find("input");
+        std::vector<std::string> inputs;
+        if (input != nullptr && input->type == JsonValue::kString) {
+            inputs.push_back(input->str);
+        } else if (input != nullptr && input->type == JsonValue::kArray && input->arr.size() <= 64) {
+            for (const auto& value : input->arr) {
+                if (value.type != JsonValue::kString) {
+                    send_http_json(client_sock, 400, "Bad Request", "{\"error\":\"invalid_input\",\"message\":\"Every input must be a string.\"}");
+                    return;
+                }
+                inputs.push_back(value.str);
+            }
         }
-        if (input_text.empty()) {
-            send_http_json(client_sock, 400, "Bad Request", "{\"error\":\"Missing input text\"}");
+        if (inputs.empty() || std::any_of(inputs.begin(), inputs.end(), [](const auto& value) { return value.empty(); })) {
+            send_http_json(client_sock, 400, "Bad Request", "{\"error\":\"invalid_input\",\"message\":\"input must be a nonempty string or an array of 1 to 64 nonempty strings.\"}");
             return;
         }
-
-        auto emb = engine_.compute_embeddings(input_text);
-        std::ostringstream js;
-        js << "{"
-           << "\"object\":\"list\","
-           << "\"model\":\"" << json_escape(engine_.hparams().model_name) << "\","
-           << "\"data\":[{\"object\":\"embedding\",\"index\":0,\"embedding\":[";
-        for (size_t i = 0; i < emb.size(); ++i) {
-            if (i > 0) js << ",";
-            js << std::fixed << std::setprecision(6) << emb[i];
+        if (extract_json_string(body, "encoding_format", "float") != "float") {
+            send_http_json(client_sock, 400, "Bad Request", "{\"error\":\"unsupported_encoding_format\"}");
+            return;
         }
-        js << "]}],"
-           << "\"usage\":{\"prompt_tokens\":" << (input_text.size() / 4 + 1) << ",\"total_tokens\":" << (input_text.size() / 4 + 1) << "}"
-           << "}";
+        const JsonValue* dimensions = parsed.find("dimensions");
+        if (dimensions != nullptr && (dimensions->type != JsonValue::kNumber || dimensions->num != engine.hparams().dim)) {
+            send_http_json(client_sock, 400, "Bad Request", "{\"error\":\"unsupported_dimensions\"}");
+            return;
+        }
+        uint64_t prompt_tokens = 0;
+        for (const auto& input_text : inputs) {
+            const size_t count = std::max<size_t>(1, engine.tokenizer().encode(input_text, true).size());
+            if (count > run_inference([&] { return engine.runtime_limits(cancellation); }).max_context) {
+                send_http_json(client_sock, 400, "Bad Request", "{\"error\":\"context_length_exceeded\"}");
+                return;
+            }
+            prompt_tokens += count;
+        }
+        std::ostringstream js;
+        js << "{\"object\":\"list\",\"model\":\"" << json_escape(engine.hparams().model_name) << "\",\"data\":[";
+        for (size_t index = 0; index < inputs.size(); ++index) {
+            const auto embedding = run_inference([&] { return engine.compute_embeddings(inputs[index], cancellation); });
+            if (index > 0) js << ",";
+            js << "{\"object\":\"embedding\",\"index\":" << index << ",\"embedding\":[";
+            for (size_t column = 0; column < embedding.size(); ++column) {
+                if (column > 0) js << ",";
+                js << std::setprecision(9) << embedding[column];
+            }
+            js << "]}";
+        }
+        finish_inference();
+        js << "],\"usage\":{\"prompt_tokens\":" << prompt_tokens << ",\"total_tokens\":" << prompt_tokens << "}}";
         send_http_json(client_sock, 200, "OK", js.str());
         return;
     }
@@ -1880,16 +2337,29 @@ void HttpServer::handle_client(uintptr_t client_sock) {
     // 0b. GET /api/tags (Ollama Standard Model Discovery)
     // ------------------------------------------------------------------------
     if (method == "GET" && path == "/api/tags") {
-        const auto& hp = engine_.hparams();
-        const std::string mname = hp.model_name.empty() ? "qwen2.5:latest" : hp.model_name;
+        const auto& hp = engine.hparams();
+        const auto& model = engine.model_file();
+        const std::string mname = hp.model_name.empty() ? "model" : hp.model_name;
+        std::string digest = engine.io_engine().primary_sha256();
+        if (digest.empty() || model.is_sharded_safetensors()) digest = model.content_sha256();
+        const std::string modified_at = file_modified_at(model.path());
+        const std::string parameter_size = model.get_str(
+            "general.size_label", model_parameter_size(model));
+        const std::string family = hp.arch.empty() ? "unknown" : hp.arch;
+        const std::string format = model.is_safetensors() ? "safetensors" : "gguf";
+        const std::string quantization = gguf_quantization_name(
+            model.get_u32("general.file_type", std::numeric_limits<uint32_t>::max()));
         std::ostringstream js;
         js << "{\"models\":[{"
            << "\"name\":\"" << json_escape(mname) << "\","
            << "\"model\":\"" << json_escape(mname) << "\","
-           << "\"modified_at\":\"2026-11-04T00:00:00Z\","
-           << "\"size\":1328288,"
-           << "\"digest\":\"sha256:moe-engine-local\","
-           << "\"details\":{\"format\":\"gguf\",\"family\":\"qwen2\",\"parameter_size\":\"0.5B\",\"quantization_level\":\"Q4_0\"}"
+           << "\"modified_at\":\"" << json_escape(modified_at) << "\","
+           << "\"size\":" << model.total_file_size() << ","
+           << "\"digest\":\"sha256:" << digest << "\","
+           << "\"details\":{\"format\":\"" << format
+           << "\",\"family\":\"" << json_escape(family)
+           << "\",\"parameter_size\":\"" << json_escape(parameter_size)
+           << "\",\"quantization_level\":\"" << quantization << "\"}"
            << "}]}";
         send_http_json(client_sock, 200, "OK", js.str());
         return;
@@ -1899,19 +2369,45 @@ void HttpServer::handle_client(uintptr_t client_sock) {
     // 1. GET /health
     // ------------------------------------------------------------------------
     if (method == "GET" && path == "/health") {
-        const auto& hw = engine_.hardware();
-        const auto& hp = engine_.hparams();
-        const auto& tm = engine_.tier_manager();
-        const auto& io = engine_.io_engine();
+        const auto& hw = engine.hardware();
+        const auto& hp = engine.hparams();
+        const auto& tm = engine.tier_manager();
+        const auto& io = engine.io_engine();
+        const auto io_stats = io.stats();
+        const auto runtime = engine.runtime_limits();
 
         std::ostringstream js;
         js << "{"
            << "\"status\":\"ok\","
            << "\"model_name\":\"" << json_escape(hp.model_name) << "\","
            << "\"architecture\":\"" << json_escape(hp.arch) << "\","
-           << "\"format\":\"" << json_escape(engine_.model_file().format()) << "\","
-           << "\"active_slots\":" << engine_.active_slot_count() << ","
+           << "\"format\":\"" << json_escape(engine.model_file().format()) << "\","
+           << "\"runtime_limits\":" << runtime_limits_json(runtime) << ","
+           << "\"scheduler\":" << scheduler_json(engine.scheduler_stats()) << ","
+           << "\"moe_routing\":{\"mode\":\"" << (runtime.cache_route_epsilon > 0.0 ? "approximate_cache_aware" : "exact_top_k") << "\","
+           << "\"approximate\":" << (runtime.cache_route_epsilon > 0.0 ? "true" : "false") << ","
+           << "\"cache_route_epsilon\":" << std::setprecision(17) << runtime.cache_route_epsilon << "},"
+           << "\"active_slots\":" << engine.active_slot_count() << ","
            << "\"queued_requests\":" << (std::max)(0, static_cast<int>(active_requests_.load()) - 1) << ","
+           << "\"cancellation\":{\"native_request_tokens\":true,\"disconnect_monitor\":true,\"io_cancel_and_drain\":true,\"disconnect_poll_interval_ms\":20},"
+           << "\"io\":{"
+           << "\"bytes_streamed\":" << io_stats.bytes_streamed << ","
+           << "\"successful_reads\":" << io_stats.successful_reads << ","
+           << "\"failed_reads\":" << io_stats.failed_reads << ","
+           << "\"timed_out_reads\":" << io_stats.timed_out_reads << ","
+           << "\"cancelled_reads\":" << io_stats.cancelled_reads << ","
+           << "\"active_reads\":" << io_stats.active_reads << ","
+           << "\"pending_reads\":" << io_stats.pending_reads << ","
+           << "\"queued_prefetch\":" << io_stats.queued_prefetch << ","
+           << "\"active_prefetch\":" << io_stats.active_prefetch << ","
+           << "\"prefetch_rejected\":" << io_stats.prefetch_rejected << ","
+           << "\"prefetch_workers\":" << io_stats.prefetch_workers << ","
+           << "\"prefetch_queue_capacity\":" << io_stats.prefetch_queue_capacity << ","
+           << "\"verified_mirrors\":" << io_stats.verified_mirrors << ","
+           << "\"rejected_mirrors\":" << io_stats.rejected_mirrors << ","
+           << "\"mirror_hash_algorithm\":\"sha256_full_file\","
+           << "\"primary_sha256\":\"" << json_escape(io.primary_sha256()) << "\""
+           << "},"
            << "\"hparams\":{"
            << "\"vocab_size\":" << hp.vocab_size << ","
            << "\"dim\":" << hp.dim << ","
@@ -1948,8 +2444,8 @@ void HttpServer::handle_client(uintptr_t client_sock) {
            << "\"ram_experts\":" << tm.ram_resident_count() << ","
            << "\"disk_experts\":" << tm.disk_only_count() << ","
            << "\"total_experts\":" << (hp.n_layers * hp.n_experts) << ","
-           << "\"dense_backbone_bytes\":" << engine_.dense_backbone_bytes() << ","
-           << "\"sparse_disk_bytes\":" << engine_.sparse_disk_bytes() << ","
+           << "\"dense_backbone_bytes\":" << engine.dense_backbone_bytes() << ","
+           << "\"sparse_disk_bytes\":" << engine.sparse_disk_bytes() << ","
            << "\"resident_cache_bytes\":" << tm.resident_bytes() << ","
            << "\"cache_hits\":" << tm.total_hits() << ","
            << "\"cache_misses\":" << tm.total_misses() << ","
@@ -1966,7 +2462,7 @@ void HttpServer::handle_client(uintptr_t client_sock) {
     // 2. GET /profile
     // ------------------------------------------------------------------------
     if (method == "GET" && path == "/profile") {
-        auto samples = engine_.recent_profiles();
+        auto samples = engine.recent_profiles();
         std::ostringstream js;
         js << "{\"samples\":[";
         for (size_t i = 0; i < samples.size(); ++i) {
@@ -1995,8 +2491,8 @@ void HttpServer::handle_client(uintptr_t client_sock) {
     // 3. GET /experts
     // ------------------------------------------------------------------------
     if (method == "GET" && path == "/experts") {
-        auto snap = engine_.tier_manager().snapshot_telemetry();
-        const auto& hp = engine_.hparams();
+        auto snap = engine.tier_manager().snapshot_telemetry();
+        const auto& hp = engine.hparams();
         std::ostringstream js;
         js << "{"
            << "\"n_layers\":" << hp.n_layers << ","
@@ -2028,8 +2524,8 @@ void HttpServer::handle_client(uintptr_t client_sock) {
     // 3b. GET /v1/slots & POST /v1/slots/clear (PagedAttention Session Management)
     // ------------------------------------------------------------------------
     if (method == "GET" && path == "/v1/slots") {
-        auto slots = engine_.list_slots();
-        auto pstats = engine_.paged_block_stats();
+        auto slots = engine.list_slots();
+        auto pstats = engine.paged_block_stats();
         std::ostringstream js;
         js << "{"
            << "\"slots\":[";
@@ -2051,6 +2547,13 @@ void HttpServer::handle_client(uintptr_t client_sock) {
            << "\"used_blocks\":" << pstats.used_blocks << ","
            << "\"free_blocks\":" << pstats.free_blocks << ","
            << "\"block_size_tokens\":" << pstats.block_size_tokens << ","
+           << "\"block_bytes\":" << pstats.block_bytes << ","
+           << "\"memory_budget_bytes\":" << pstats.memory_budget_bytes << ","
+           << "\"global_memory_bytes\":" << pstats.global_memory_bytes << ","
+           << "\"global_used_blocks\":" << pstats.global_used_blocks << ","
+           << "\"global_block_limit\":" << pstats.global_block_limit << ","
+           << "\"active_leases\":" << pstats.active_leases << ","
+           << "\"allocation\":\"paged_fp16\","
            << "\"memory_bytes\":" << pstats.memory_bytes
            << "}"
            << "}";
@@ -2095,7 +2598,7 @@ void HttpServer::handle_client(uintptr_t client_sock) {
         // Clear under the slot's generation mutex so a clear cannot land
         // mid-generation on that slot.
         std::unique_lock<std::mutex> clear_lock(slot_mutexes_[slot_id]);
-        bool cleared = engine_.clear_slot(slot_id);
+        bool cleared = engine.clear_slot(slot_id);
         std::ostringstream js;
         js << "{\"status\":\"ok\",\"slot_id\":" << slot_id << ",\"cleared\":" << (cleared ? "true" : "false") << "}";
         send_http_json(client_sock, 200, "OK", js.str());
@@ -2106,32 +2609,11 @@ void HttpServer::handle_client(uintptr_t client_sock) {
     // 3c. GET /api/config & GET /v1/config (Retrieve Live moe_config.json)
     // ------------------------------------------------------------------------
     if (method == "GET" && (path == "/api/config" || path == "/v1/config")) {
-        std::ifstream ifs("moe_config.json");
-        std::string json_content;
-        if (ifs.is_open()) {
-            json_content = std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-        }
-        if (json_content.empty()) {
-            const auto& hp = engine_.hparams();
-            std::ostringstream js;
-            js << "{\n"
-               << "  \"engine\": \"MoE-Stream-Engine-v2\",\n"
-               << "  \"first_run_completed\": true,\n"
-               << "  \"model_path\": \"" << (hp.model_name.empty() ? "models/test_qwen.gguf" : hp.model_name) << "\",\n"
-               << "  \"bypass_io\": true,\n"
-               << "  \"direct_dma\": true,\n"
-               << "  \"paged_attention_blocks\": 2048,\n"
-               << "  \"active_slots\": 4,\n"
-               << "  \"max_context\": 32768,\n"
-               << "  \"api_port\": " << port_ << ",\n"
-               << "  \"speculative_draft_tokens\": 3,\n"
-               << "  \"temperature\": 0.7,\n"
-               << "  \"top_p\": 0.9\n"
-               << "}";
-            json_content = js.str();
-        }
-        // Never leak a stored api_key through the read endpoint.
-        send_http_json(client_sock, 200, "OK", redact_api_key(json_content));
+        auto config = read_native_config();
+        JsonValue effective;
+        json_parse_value(runtime_limits_json(engine.runtime_limits()), effective);
+        set_json_field(config, "effective_runtime", effective);
+        send_http_json(client_sock, 200, "OK", redact_api_key(serialize_json(config)));
         return;
     }
 
@@ -2139,108 +2621,59 @@ void HttpServer::handle_client(uintptr_t client_sock) {
     // 3d. POST /api/config & POST /v1/config (Update & Persist moe_config.json)
     // ------------------------------------------------------------------------
     if (method == "POST" && (path == "/api/config" || path == "/v1/config")) {
-        std::string model_path = extract_json_string(body, "model_path", "models/test_qwen.gguf");
-        bool bypass_io = extract_json_bool(body, "bypass_io", true);
-        bool direct_dma = extract_json_bool(body, "direct_dma", true);
-        int paged_blocks = static_cast<int>(extract_json_number(body, "paged_attention_blocks", 2048.0));
-        int active_slots = static_cast<int>(extract_json_number(body, "active_slots", 4.0));
-        int max_ctx = static_cast<int>(extract_json_number(body, "max_context", 32768.0));
-        int api_port = static_cast<int>(extract_json_number(body, "api_port", static_cast<double>(port_)));
-        int spec_tokens = static_cast<int>(extract_json_number(body, "speculative_draft_tokens", 3.0));
-        double temp = extract_json_number(body, "temperature", 0.7);
-        double top_p = extract_json_number(body, "top_p", 0.9);
-        // Preserve the stored API key and bind host: a config update must not
-        // silently wipe the key or the loopback bind. The body may override
-        // api_host; api_key is never accepted from a request body (env or
-        // direct file edit only).
-        std::string keep_key = read_config_string("api_key", "");
-        std::string keep_host = extract_json_string(body, "api_host", read_config_string("api_host", "127.0.0.1"));
-
-        // Validate ranges instead of persisting arbitrary numbers (a
-        // negative active_slots or a 0 api_port used to be written verbatim
-        // and break the next start).
-        {
-            std::string cfg_err;
-            if (model_path.size() > 1024) cfg_err = "model_path must be at most 1024 characters";
-            else validate_server_config(paged_blocks, active_slots, max_ctx, api_port,
-                                        spec_tokens, temp, top_p, keep_host, cfg_err);
-            if (!cfg_err.empty()) {
-                std::ostringstream ej;
-                ej << "{\"error\":\"invalid_parameter\",\"message\":\"" << json_escape(cfg_err) << "\"}";
-                send_http_json(client_sock, 400, "Bad Request", ej.str());
-                return;
-            }
+        if (!llama_upstream_host_.empty())
+            throw InferenceLimitError(501, "upstream_runtime_configuration", "Native KV limits cannot be applied to the external llama-server backend.");
+        std::unique_lock<std::mutex> update_lock(model_load_mutex_, std::try_to_lock);
+        if (!update_lock.owns_lock()) throw InferenceLimitError(409, "model_load_in_progress", "A model or configuration update is already in progress.");
+        const auto active = engine_.load();
+        auto config = read_native_config();
+        JsonValue update;
+        json_parse_value(body.empty() ? "{}" : body, update);
+        static const std::vector<std::string> allowed = {"model_path", "bypass_io", "direct_dma", "paged_attention_blocks",
+            "active_slots", "max_context", "kv_cache_memory_mb", "inference_queue_capacity", "cache_route_epsilon", "api_port", "api_host", "speculative_draft_tokens", "temperature", "top_p"};
+        for (const auto& key : allowed) if (const auto* value = update.find(key)) set_json_field(config, key, *value);
+        const auto limits = parse_runtime_limits(config, active->configured_runtime_limits());
+        const auto integer_port = config_integer(config, "api_port", port_, 1, 65535);
+        const auto spec = config_integer(config, "speculative_draft_tokens", 3, 0, 16);
+        const auto serialized = serialize_json(config);
+        const auto model_path = extract_json_string(serialized, "model_path", active->model_file().path());
+        const auto host = extract_json_string(serialized, "api_host", host_);
+        std::string error;
+        validate_server_config(limits.paged_attention_blocks, limits.active_slots, limits.max_context,
+            static_cast<int>(integer_port), static_cast<int>(spec), extract_json_number(serialized, "temperature", .7),
+            extract_json_number(serialized, "top_p", .9), host, error);
+        if (model_path.size() > 1024) error = "model_path must be at most 1024 characters";
+        for (const auto& key : {"temperature", "top_p"}) {
+            if (const auto* value = config.find(key); value && value->type != JsonValue::kNumber) error = std::string(key) + " must be a number";
         }
-
-        // Write atomically (temp file + rename) and JSON-escape every
-        // caller-controlled string. The old code interpolated model_path
-        // and api_host raw into moe_config.json, so a body like
-        // {"model_path": "x\", \"api_key\": \"pwned"} injected arbitrary
-        // JSON into the config — including an api_key the endpoint claims
-        // never to accept from a request body.
-        std::string cfg_tmp = "moe_config.json.tmp";
-        {
-            std::ofstream ofs(cfg_tmp, std::ios::trunc | std::ios::binary);
-            if (!ofs.is_open()) {
-                send_http_json(client_sock, 500, "Internal Server Error",
-                               "{\"error\":\"config_write_failed\",\"message\":\"Could not write moe_config.json.\"}");
-                return;
-            }
-            ofs << "{\n"
-                << "  \"engine\": \"MoE-Stream-Engine-v2\",\n"
-                << "  \"first_run_completed\": true,\n"
-                << "  \"model_path\": \"" << json_escape(model_path) << "\",\n"
-                << "  \"bypass_io\": " << (bypass_io ? "true" : "false") << ",\n"
-                << "  \"direct_dma\": " << (direct_dma ? "true" : "false") << ",\n"
-                << "  \"paged_attention_blocks\": " << paged_blocks << ",\n"
-                << "  \"active_slots\": " << active_slots << ",\n"
-                << "  \"max_context\": " << max_ctx << ",\n"
-                << "  \"api_port\": " << api_port << ",\n"
-                << "  \"api_host\": \"" << json_escape(keep_host) << "\",\n";
-            if (!keep_key.empty()) ofs << "  \"api_key\": \"" << json_escape(keep_key) << "\",\n";
-            ofs << "  \"speculative_draft_tokens\": " << spec_tokens << ",\n"
-                << "  \"temperature\": " << temp << ",\n"
-                << "  \"top_p\": " << top_p << "\n"
-                << "}\n";
-            ofs.close();
-            if (!ofs) {
-                std::error_code ec;
-                std::filesystem::remove(cfg_tmp, ec);
-                send_http_json(client_sock, 500, "Internal Server Error",
-                               "{\"error\":\"config_write_failed\",\"message\":\"Could not write moe_config.json.\"}");
-                return;
-            }
+        for (const auto& key : {"model_path", "api_host"}) {
+            if (const auto* value = config.find(key); value && value->type != JsonValue::kString) error = std::string(key) + " must be a string";
         }
-        {
-            std::error_code ec;
-            std::filesystem::rename(cfg_tmp, "moe_config.json", ec);
-            if (ec) {
-                std::filesystem::remove(cfg_tmp, ec);
-                send_http_json(client_sock, 500, "Internal Server Error",
-                               "{\"error\":\"config_write_failed\",\"message\":\"Could not write moe_config.json.\"}");
-                return;
+        if (!error.empty()) throw InferenceLimitError(400, "invalid_parameter", error);
+        active->configure_runtime(limits, [&] {
+            const std::string temporary = "moe_config.json.tmp." + std::to_string(now_us());
+            std::ofstream output(utf8_path(temporary), std::ios::binary | std::ios::trunc);
+            output << serialized << "\n";
+            output.close();
+            std::error_code failure;
+            if (output) {
+#ifdef _WIN32
+                if (!MoveFileExW(utf8_path(temporary).c_str(), L"moe_config.json",
+                                 MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                    failure = std::error_code(GetLastError(), std::system_category());
+#else
+                std::filesystem::rename(utf8_path(temporary), utf8_path("moe_config.json"), failure);
+#endif
             }
-        }
-
-        std::ostringstream js;
-        js << "{\n"
-           << "  \"status\": \"ok\",\n"
-           << "  \"message\": \"System configuration updated and written to moe_config.json\",\n"
-           << "  \"config\": {\n"
-           << "    \"model_path\": \"" << json_escape(model_path) << "\",\n"
-           << "    \"bypass_io\": " << (bypass_io ? "true" : "false") << ",\n"
-           << "    \"direct_dma\": " << (direct_dma ? "true" : "false") << ",\n"
-           << "    \"paged_attention_blocks\": " << paged_blocks << ",\n"
-           << "    \"active_slots\": " << active_slots << ",\n"
-           << "    \"max_context\": " << max_ctx << ",\n"
-           << "    \"api_port\": " << api_port << ",\n"
-           << "    \"api_host\": \"" << json_escape(keep_host) << "\",\n"
-           << "    \"speculative_draft_tokens\": " << spec_tokens << ",\n"
-           << "    \"temperature\": " << temp << ",\n"
-           << "    \"top_p\": " << top_p << "\n"
-           << "  }\n"
-           << "}";
-        send_http_json(client_sock, 200, "OK", js.str());
+            if (!output || failure) {
+                std::filesystem::remove(utf8_path(temporary), failure);
+                throw InferenceLimitError(500, "config_write_failed", "Could not atomically persist moe_config.json; runtime limits were not changed.");
+            }
+        });
+        std::ostringstream response;
+        response << "{\"status\":\"ok\",\"message\":\"Runtime limits applied. Idle KV caches are cleared when limits change; transcripts are not modified. Sampling is request-scoped; network and model selection changes require restart.\",\"config\":"
+            << redact_api_key(serialized) << ",\"effective_runtime\":" << runtime_limits_json(active->runtime_limits()) << "}";
+        send_http_json(client_sock, 200, "OK", response.str());
         return;
     }
 
@@ -2253,7 +2686,7 @@ void HttpServer::handle_client(uintptr_t client_sock) {
         std::vector<ToolDefinition> tools = parse_chat_tools(body);
         if (extract_json_string(body, "tool_choice", "") == "none") tools.clear();
         const std::vector<ToolDefinition>* tools_ptr = tools.empty() ? nullptr : &tools;
-        std::string user_prompt = format_chat_prompt_for_arch(body, engine_, tools_ptr);
+        std::string user_prompt = format_chat_prompt_for_arch(body, engine, tools_ptr);
         bool stream = extract_json_bool(body, "stream", true);
         uint32_t max_tokens = static_cast<uint32_t>(std::clamp(extract_json_number(body, "max_tokens", 1024.0), 1.0, 4096.0));
         // Slot ids are validated, not silently wrapped: a huge or negative
@@ -2270,7 +2703,7 @@ void HttpServer::handle_client(uintptr_t client_sock) {
         // server.h): two concurrent chats on one slot corrupt each other's
         // KV state and both return garbled text. Held for the whole
         // handler — all three generate_stream call sites below.
-        std::lock_guard<std::mutex> slot_lock(slot_mutexes_[slot_id]);
+        auto slot_lock = run_inference([&] { return lock_for_inference(slot_mutexes_[slot_id], cancellation); });
         bool compaction = extract_json_bool(body, "context_compaction", true);
         bool continue_asst = extract_json_bool(body, "continue_assistant", false);
         // Speculative prompt-lookup is on by default for smoother streaming
@@ -2301,6 +2734,16 @@ void HttpServer::handle_client(uintptr_t client_sock) {
             }
         }
 
+        auto cache_lease = run_inference([&] { return engine.reserve_generation(user_prompt, max_tokens, slot_id, compaction, continue_asst, cancellation); });
+
+        MoETransformerEngine::GenerationStats generation_stats;
+        auto finish_reason = [&]() {
+            return generation_stats.stop_tokens == 0 && generation_stats.generated_tokens >= max_tokens ? "length" : "stop";
+        };
+        auto completion_tokens = [&]() {
+            return generation_stats.generated_tokens + generation_stats.stop_tokens;
+        };
+
         // --- Tool-calling path: generation is buffered, because the
         // content-vs-tool_calls decision is atomic — nothing is sent before
         // the full reply is parsed. The reply is either plain content
@@ -2311,7 +2754,7 @@ void HttpServer::handle_client(uintptr_t client_sock) {
             std::string reasoning_acc;
             std::string content_acc;
             ProfileSample final_prof{};
-            engine_.generate_stream(user_prompt, max_tokens, slot_id, compaction, scfg,
+            run_inference([&] { engine.generate_stream(user_prompt, max_tokens, slot_id, compaction, scfg,
                 [&](const std::string& piece, bool is_reasoning, uint32_t, const ProfileSample& prof) {
                     final_prof = prof;
                     if (is_reasoning) reasoning_acc += piece;
@@ -2321,11 +2764,13 @@ void HttpServer::handle_client(uintptr_t client_sock) {
                 continue_asst,
                 speculative,
                 draft_count,
-                generation_control
-            );
+                generation_control,
+                &generation_stats, cancellation
+            ); });
+            finish_inference();
             std::vector<ParsedToolCall> calls = parse_tool_calls_from_text(content_acc, tools);
             const std::string cmpl_id = "chatcmpl-moe-" + std::to_string(now_us());
-            const std::string mname = json_escape(engine_.hparams().model_name);
+            const std::string mname = json_escape(engine.hparams().model_name);
 
             if (!stream) {
                 std::ostringstream js;
@@ -2341,11 +2786,11 @@ void HttpServer::handle_client(uintptr_t client_sock) {
                        << "\"reasoning_content\":\"" << json_escape(reasoning_acc) << "\","
                        << "\"content\":\"" << json_escape(content_acc) << "\"";
                 }
-                js << "},\"finish_reason\":\"" << (calls.empty() ? "stop" : "tool_calls") << "\"}],"
+                js << "},\"finish_reason\":\"" << (calls.empty() ? finish_reason() : "tool_calls") << "\"}],"
                    << "\"usage\":{"
-                   << "\"prompt_tokens\":" << (user_prompt.size() / 4 + 1) << ","
-                   << "\"completion_tokens\":" << (content_acc.size() / 4 + 1) << ","
-                   << "\"total_tokens\":" << ((user_prompt.size() + content_acc.size()) / 4 + 2)
+                   << "\"prompt_tokens\":" << generation_stats.prompt_tokens << ","
+                   << "\"completion_tokens\":" << completion_tokens() << ","
+                   << "\"total_tokens\":" << (generation_stats.prompt_tokens + completion_tokens())
                    << "},"
                    << "\"moe_telemetry\":{"
                    << "\"tok_per_sec\":" << final_prof.tok_per_sec << ","
@@ -2365,7 +2810,7 @@ void HttpServer::handle_client(uintptr_t client_sock) {
                     << "X-JXAI-Request-ID: " << g_request_id << "\r\n"
                     << cors_response_header() << "\r\n";
             std::string hstr = sse_hdr.str();
-            if (!send_all(client_sock, hstr.data(), hstr.size())) return;
+            if (!send_request_data(hstr.data(), hstr.size())) return;
             std::ostringstream ev;
             ev << "data: {"
                << "\"id\":\"" << cmpl_id << "\","
@@ -2377,22 +2822,22 @@ void HttpServer::handle_client(uintptr_t client_sock) {
             } else {
                 ev << "\"role\":\"assistant\",\"content\":\"" << json_escape(content_acc) << "\"";
             }
-            ev << "},\"finish_reason\":\"" << (calls.empty() ? "stop" : "tool_calls") << "\"}]"
+            ev << "},\"finish_reason\":\"" << (calls.empty() ? finish_reason() : "tool_calls") << "\"}]"
                << "}\n\n";
             std::string chunk = ev.str();
-            send_all(client_sock, chunk.data(), chunk.size());
+            send_request_data(chunk.data(), chunk.size());
             std::ostringstream fin;
             fin << "data: {"
                 << "\"id\":\"" << cmpl_id << "\","
                 << "\"object\":\"chat.completion.chunk\","
                 << "\"model\":\"" << mname << "\","
                 << "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\""
-                << (calls.empty() ? "stop" : "tool_calls") << "\"}]"
+                << (calls.empty() ? finish_reason() : "tool_calls") << "\"}]"
                 << "}\n\n";
             std::string fstr = fin.str();
-            send_all(client_sock, fstr.data(), fstr.size());
+            send_request_data(fstr.data(), fstr.size());
             const char* done_msg = "data: [DONE]\n\n";
-            send_all(client_sock, done_msg, std::strlen(done_msg));
+            send_request_data(done_msg, std::strlen(done_msg));
             return;
         }
 
@@ -2400,7 +2845,7 @@ void HttpServer::handle_client(uintptr_t client_sock) {
             std::string reasoning_acc;
             std::string content_acc;
             ProfileSample final_prof{};
-            engine_.generate_stream(user_prompt, max_tokens, slot_id, compaction, scfg,
+            run_inference([&] { engine.generate_stream(user_prompt, max_tokens, slot_id, compaction, scfg,
                 [&](const std::string& piece, bool is_reasoning, uint32_t, const ProfileSample& prof) {
                     final_prof = prof;
                     if (is_reasoning) reasoning_acc += piece;
@@ -2410,23 +2855,25 @@ void HttpServer::handle_client(uintptr_t client_sock) {
                 continue_asst,
                 speculative,
                 draft_count,
-                generation_control
-            );
+                generation_control,
+                &generation_stats, cancellation
+            ); });
+            finish_inference();
 
             std::ostringstream js;
             js << "{"
                << "\"id\":\"chatcmpl-moe-" << now_us() << "\","
                << "\"object\":\"chat.completion\","
-               << "\"model\":\"" << json_escape(engine_.hparams().model_name) << "\","
+               << "\"model\":\"" << json_escape(engine.hparams().model_name) << "\","
                << "\"choices\":[{\"index\":0,\"message\":{"
                << "\"role\":\"assistant\","
                << "\"reasoning_content\":\"" << json_escape(reasoning_acc) << "\","
                << "\"content\":\"" << json_escape(content_acc) << "\""
-               << "},\"finish_reason\":\"stop\"}],"
+               << "},\"finish_reason\":\"" << finish_reason() << "\"}],"
                << "\"usage\":{"
-               << "\"prompt_tokens\":" << (user_prompt.size() / 4 + 1) << ","
-               << "\"completion_tokens\":" << (content_acc.size() / 4 + 1) << ","
-               << "\"total_tokens\":" << ((user_prompt.size() + content_acc.size()) / 4 + 2)
+               << "\"prompt_tokens\":" << generation_stats.prompt_tokens << ","
+               << "\"completion_tokens\":" << completion_tokens() << ","
+               << "\"total_tokens\":" << (generation_stats.prompt_tokens + completion_tokens())
                << "},"
                << "\"moe_telemetry\":{"
                << "\"tok_per_sec\":" << final_prof.tok_per_sec << ","
@@ -2447,13 +2894,13 @@ void HttpServer::handle_client(uintptr_t client_sock) {
                 << "X-JXAI-Request-ID: " << g_request_id << "\r\n"
                 << cors_response_header() << "\r\n";
         std::string hstr = sse_hdr.str();
-        if (!send_all(client_sock, hstr.data(), hstr.size())) return;
+        if (!send_request_data(hstr.data(), hstr.size())) return;
 
         const std::string cmpl_id = "chatcmpl-moe-" + std::to_string(now_us());
-        const std::string mname = json_escape(engine_.hparams().model_name);
+        const std::string mname = json_escape(engine.hparams().model_name);
         std::string streamed_content_acc;
 
-        engine_.generate_stream(user_prompt, max_tokens, slot_id, compaction, scfg,
+        run_inference([&] { engine.generate_stream(user_prompt, max_tokens, slot_id, compaction, scfg,
             [&](const std::string& piece, bool is_reasoning, uint32_t tid, const ProfileSample& prof) {
                 if (!is_reasoning) streamed_content_acc += piece;
                 std::ostringstream ev;
@@ -2479,13 +2926,15 @@ void HttpServer::handle_client(uintptr_t client_sock) {
                    << "}"
                    << "}\n\n";
                 std::string chunk = ev.str();
-                return send_all(client_sock, chunk.data(), chunk.size());
+                return send_request_data(chunk.data(), chunk.size());
             },
             continue_asst,
             speculative,
             draft_count,
-            generation_control
-        );
+            generation_control,
+                &generation_stats, cancellation
+        ); });
+        finish_inference();
 
         // Only emit synthetic HTML/SVG fallback snippet on tiny forged test models when the model did not emit HTML/SVG itself
         bool has_own_html = (streamed_content_acc.find("```html") != std::string::npos ||
@@ -2494,14 +2943,14 @@ void HttpServer::handle_client(uintptr_t client_sock) {
                              streamed_content_acc.find("<div") != std::string::npos);
         std::string lower_p = user_prompt;
         std::transform(lower_p.begin(), lower_p.end(), lower_p.begin(), ::tolower);
-        if (!has_own_html && engine_.hparams().vocab_size <= 1024 &&
+        if (!has_own_html && engine.hparams().vocab_size <= 1024 &&
             (lower_p.find("html") != std::string::npos || lower_p.find("svg") != std::string::npos || lower_p.find("widget") != std::string::npos)) {
             std::string html_snippet = "\n\n```html\n<div style=\"font-family:system-ui;background:#0f172a;color:#f8fafc;padding:16px;border-radius:10px;border:1px solid #334155\">\n  <h4 style=\"margin:0 0 8px;color:#38bdf8\">Live MoE Telemetry Sandbox</h4>\n  <svg width=\"260\" height=\"64\" viewBox=\"0 0 260 64\">\n    <rect x=\"4\" y=\"12\" width=\"75\" height=\"40\" rx=\"6\" fill=\"#6366f1\"/>\n    <rect x=\"92\" y=\"12\" width=\"75\" height=\"40\" rx=\"6\" fill=\"#0ea5e9\"/>\n    <rect x=\"180\" y=\"12\" width=\"75\" height=\"40\" rx=\"6\" fill=\"#10b981\"/>\n    <text x=\"18\" y=\"36\" fill=\"#fff\" font-size=\"11\">VRAM Core</text>\n    <text x=\"106\" y=\"36\" fill=\"#fff\" font-size=\"11\">LFRU RAM</text>\n    <text x=\"192\" y=\"36\" fill=\"#fff\" font-size=\"11\">PILOT NVMe</text>\n  </svg>\n</div>\n```";
             std::ostringstream ev;
             ev << "data: {\"id\":\"" << cmpl_id << "\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\""
                << json_escape(html_snippet) << "\"},\"finish_reason\":null}]}\n\n";
             std::string chunk = ev.str();
-            send_all(client_sock, chunk.data(), chunk.size());
+            send_request_data(chunk.data(), chunk.size());
         }
 
         std::ostringstream final_chunk;
@@ -2509,13 +2958,13 @@ void HttpServer::handle_client(uintptr_t client_sock) {
                     << "\"id\":\"" << cmpl_id << "\","
                     << "\"object\":\"chat.completion.chunk\","
                     << "\"model\":\"" << mname << "\","
-                    << "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]"
+                    << "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" << finish_reason() << "\"}]"
                     << "}\n\n";
         std::string fc_str = final_chunk.str();
-        send_all(client_sock, fc_str.data(), fc_str.size());
+        send_request_data(fc_str.data(), fc_str.size());
 
         const char* done_msg = "data: [DONE]\n\n";
-        send_all(client_sock, done_msg, std::strlen(done_msg));
+        send_request_data(done_msg, std::strlen(done_msg));
         return;
     }
 
@@ -2531,7 +2980,8 @@ void HttpServer::handle_client(uintptr_t client_sock) {
         }
 
         ProfileSample prof{};
-        auto scores = engine_.evaluate_system_one(doc, query, options, &prof);
+        auto scores = run_inference([&] { return engine.evaluate_system_one(doc, query, options, &prof, cancellation); });
+        finish_inference();
 
         std::ostringstream js;
         js << "{"
@@ -2580,7 +3030,8 @@ void HttpServer::handle_client(uintptr_t client_sock) {
         float guidance  = static_cast<float>(g_raw);
         uint64_t seed   = static_cast<uint64_t>(extract_json_number(body, "seed", 42.0));
 
-        auto img = NeuralLatentSynthesizer::generate(engine_, prompt, width, height, steps, guidance, seed);
+        auto img = run_inference([&] { return NeuralLatentSynthesizer::generate(engine, prompt, width, height, steps, guidance, seed, cancellation); });
+        finish_inference();
 
         std::ostringstream js;
         js << "{"
@@ -2625,31 +3076,31 @@ void HttpServer::handle_client(uintptr_t client_sock) {
             send_http_json(client_sock, 403, "Forbidden", "{\"error\":\"Forbidden\"}");
             return;
         }
-        target_p = resolved;
+        target_p = utf8_path(resolved);
 
-        if (!std::filesystem::exists(target_p) || !std::filesystem::is_regular_file(target_p)) {
+        if (!std::filesystem::exists(utf8_path(target_p)) || !std::filesystem::is_regular_file(utf8_path(target_p))) {
             // SPA fallback — only when the fallback itself stays under root.
             std::string index_resolved;
             if (!resolve_under_root(web_root_, "index.html", index_resolved) ||
-                !std::filesystem::exists(index_resolved) ||
-                !std::filesystem::is_regular_file(index_resolved)) {
+                !std::filesystem::exists(utf8_path(index_resolved)) ||
+                !std::filesystem::is_regular_file(utf8_path(index_resolved))) {
                 send_http_json(client_sock, 404, "Not Found", "{\"error\":\"Not found\"}");
                 return;
             }
-            target_p = index_resolved;
+            target_p = utf8_path(index_resolved);
         }
 
         std::error_code ec;
-        const auto fsize = std::filesystem::file_size(target_p, ec);
+        const auto fsize = std::filesystem::file_size(utf8_path(target_p), ec);
         if (ec || fsize > kMaxStaticFileBytes) {
             send_http_json(client_sock, 413, "Content Too Large",
                            "{\"error\":\"file_too_large\",\"message\":\"Static file exceeds the 32 MiB limit.\"}");
             return;
         }
 
-        std::ifstream ifs(target_p, std::ios::binary);
+        std::ifstream ifs(utf8_path(target_p), std::ios::binary);
         std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-        std::string mime = mime_type_for_path(target_p.string());
+        std::string mime = mime_type_for_path(path_utf8(target_p));
 
         std::ostringstream hdr;
         hdr << "HTTP/1.1 200 OK\r\n"
@@ -2669,4 +3120,3 @@ void HttpServer::handle_client(uintptr_t client_sock) {
 }
 
 } // namespace moe
-

@@ -104,7 +104,7 @@ export const App: React.FC = () => {
     const now = Date.now();
     let allocation;
     try {
-      allocation = allocateSessionCacheSlot(sourceSessions, sessionId, now);
+      allocation = allocateSessionCacheSlot(sourceSessions, sessionId, now, health?.runtime_limits?.active_slots ?? 64);
     } catch {
       setCacheWarning('Could not allocate a model cache slot for this chat.');
       return null;

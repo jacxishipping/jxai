@@ -42,7 +42,7 @@ public:
         uint32_t n_experts,
         size_t max_ram_slots,
         size_t max_vram_slots,
-        float cache_route_eps = 0.08f
+        double cache_route_eps = 0.0
     );
 
     // LFRU Score formula: Score = (Frequency * 256) + min(255, Recency)
@@ -72,6 +72,9 @@ public:
         uint32_t n_experts,
         uint32_t top_k
     );
+
+    void set_cache_route_epsilon(double epsilon);
+    double cache_route_epsilon() const;
 
     void step_tick() { current_step_++; }
 
@@ -109,7 +112,7 @@ private:
     uint32_t n_experts_ = 0;
     size_t max_ram_slots_ = 32;
     size_t max_vram_slots_ = 16;
-    float cache_route_eps_ = 0.08f;
+    double cache_route_eps_ = 0.0;
     uint32_t current_step_ = 1;
 
     std::unordered_map<uint64_t, ExpertCacheEntry> cache_;
@@ -123,4 +126,3 @@ private:
 };
 
 } // namespace moe
-

@@ -100,8 +100,10 @@ ImageGenerationResult NeuralLatentSynthesizer::generate(
     uint32_t height,
     uint32_t steps,
     float guidance_scale,
-    uint64_t seed
+    uint64_t seed,
+    std::stop_token cancellation
 ) {
+    auto operation_lock = lock_for_inference(engine.image_mutex_, cancellation);
     const double t0 = now_ms();
     ImageGenerationResult res;
     res.prompt = prompt;
@@ -113,11 +115,12 @@ ImageGenerationResult NeuralLatentSynthesizer::generate(
 
     // 1. Condition latent tensor using real MoE Transformer forward pass on prompt tokens
     const uint32_t img_slot = 8888;
-    engine.reset_slot(img_slot);
     auto toks = engine.tokenizer().encode(prompt.empty() ? "neural cosmos" : prompt, true);
+    auto cache_lease = engine.reserve_cache(img_slot, static_cast<uint32_t>(toks.size()), cancellation);
+    engine.reset_slot(img_slot, cancellation);
     std::vector<float> cond_logits;
     for (uint32_t tid : toks) {
-        cond_logits = engine.forward_token(tid, img_slot, nullptr);
+        cond_logits = engine.forward_token(tid, img_slot, nullptr, true, nullptr, cancellation);
     }
 
     auto telem = engine.tier_manager().snapshot_telemetry();
@@ -161,6 +164,7 @@ ImageGenerationResult NeuralLatentSynthesizer::generate(
 
     const float cfg_factor = std::clamp(guidance_scale / 10.0f, 0.2f, 1.5f);
     for (uint32_t s = 1; s <= res.steps; ++s) {
+        throw_if_cancelled(cancellation);
         float t = static_cast<float>(s) / static_cast<float>(res.steps);
         float sigma = (1.0f - t) * 1.0f;
         float alpha = std::clamp(0.28f * cfg_factor + 0.35f * t, 0.15f, 0.92f);
@@ -186,8 +190,8 @@ ImageGenerationResult NeuralLatentSynthesizer::generate(
 
     res.final_svg_data_uri = res.previews.back().svg_data_uri;
     res.elapsed_ms = now_ms() - t0;
+    throw_if_cancelled(cancellation);
     return res;
 }
 
 } // namespace moe
-

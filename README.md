@@ -4,7 +4,8 @@ JXAI is a local inference product built around a custom native C++ engine
 (`moe_engine`): GGUF/SafeTensors model loading, a C++20 SIMD transformer
 (AVX2 with runtime dispatch, optional AVX-512), an OpenAI-compatible HTTP
 server with SSE streaming, and a React web UI served by the engine itself.
-There is also a Tauri desktop shell that spawns the same engine.
+Windows 11 has a native WinUI 3 desktop app built with the Windows 11 SDK
+and Windows App SDK. It manages the same engine without a browser shell.
 
 **The native engine is the default backend.** The normal workflow
 (`./start_jxai.sh`) builds or locates `moe_engine`, starts
@@ -26,7 +27,7 @@ assuming a model, architecture, or quant type will work.
 
 | Requirement | Notes |
 |---|---|
-| C++20 compiler | GCC 11+ / Clang 14+ on Linux; MSVC on Windows. The Linux/macOS build is a **portable baseline with runtime AVX2 dispatch** — it runs on CPUs without AVX2. The MSVC build still requires AVX2 (see [Acceleration](#7-acceleration-and-io)). |
+| C++20 compiler | GCC 11+ / Clang 14+ on Linux; MSVC on Windows. The Linux/macOS build is a **portable baseline with runtime AVX2 dispatch** — it runs on CPUs without AVX2. The MSVC build requires AVX2, FMA, F16C, and OS-enabled AVX state; unsupported CPUs are rejected before engine initialization (see [Acceleration](#7-acceleration-and-io)). |
 | CMake ≥ 3.20 | `cmake -S . -B build` |
 | Python 3 | Used by `start_jxai.sh` to read `moe_config.json`. No Python runtime is needed for inference. |
 | Node.js 22 + npm | Only to build the web UI (`cd web && npm ci && npm run build`). The launcher builds it automatically if the bundle is missing. |
@@ -48,13 +49,16 @@ Prebuilt Windows x64 packages are produced by CI and tagged releases:
 - **Actions artifacts** — every green CI run on `main` / PRs uploads the same
   zip as artifact `jxai-windows-x64` (Actions → latest run → Artifacts).
 
-Unzip, pull a GGUF into `models\real\`, then double-click `start_jxai.bat`.
-See `README-WINDOWS.txt` inside the zip. Requires Windows 10/11 x64 with AVX2.
+Extract the entire zip, then double-click `start_jxai.bat` to open native
+JXAI Studio. Browse to a real GGUF in **Models & engine** and click
+**Start engine**. Requires Windows 11 x64 (build 22000+) with AVX2, FMA,
+F16C, and OS-enabled AVX state for inference. App runtimes are bundled; no compiler or separate .NET install
+is needed. See `README-WINDOWS.txt` inside the zip.
 
 ```powershell
 .\moe_engine.exe pull Qwen/Qwen2.5-0.5B-Instruct-GGUF --out models\real
 .\start_jxai.bat
-# Web UI → http://127.0.0.1:8001/
+# Opens native Windows 11 Studio; the independent web UI is optional.
 ```
 
 To cut a new public zip from this repo: push a `v*` tag, or run
@@ -68,16 +72,22 @@ cmake --build build -j
 # Produces build/moe_engine
 ```
 
-Windows (MSVC):
+Windows 11 (MSVC + .NET 10 SDK + Windows 11 SDK 10.0.26100.0):
 
 ```powershell
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --config Release --parallel
-# Produces build\Release\moe_engine.exe
-# Optional portable zip: powershell -File scripts/package_windows.ps1
+powershell -NoProfile -File scripts/build_windows.ps1 -Package
+.\run_studio.bat
+# Engine: build\Release\moe_engine.exe
+# WinUI:  build\windows-x64\studio\Jxai.Studio.exe
+# Zip:    dist\jxai-windows-x64.zip
 ```
 
-Build the web UI (the launcher does this for you if `web/dist` is missing):
+See [native Windows build details](desktop/windows/README.md). The legacy
+Direct2D app and Tauri shell are removed. The native UI includes streaming
+chat, saved conversations, Markdown export, model management, live
+diagnostics, Windows theme support, and optional Credential Locker keys.
+
+Build the independent web UI (the Linux launcher does this for you if `web/dist` is missing):
 
 ```bash
 cd web && npm ci && npm run build
@@ -194,11 +204,14 @@ Keys: Enter send · ↑/↓ input history · Ctrl+N newline · Esc abort stream 
 Commands: `/help` `/clear` (chat + KV slot) `/model list|load` `/temp` `/tokens` `/slot` `/system` `/setup` (in-process wizard) `/retry` `/quit`.
 Wizard catalog includes verified Qwen2.5 / Llama-3.2 / Qwen3 / Gemma-3 / Phi-3 GGUFs plus a local-path option.
 
-### Desktop (Tauri)
+### Desktop (Windows 11 / WinUI 3)
 
-The desktop shell (`desktop/`) spawns the same native engine
-(`moe_engine serve --port 8001 --web-dir web/dist`) and opens the built-in
-UI. It does not use Ollama.
+The native application (`desktop/windows/`) uses real WinUI 3 controls,
+Mica, native file pickers, system/light/dark themes, per-monitor DPI,
+keyboard shortcuts, and Windows App Lifecycle single-instance activation.
+It starts the native engine only when you choose a real model, and can
+also connect to an existing local or HTTPS remote engine. It does not
+use Ollama or embed the web UI. See [Windows documentation](desktop/windows/README.md).
 
 ---
 
@@ -290,11 +303,16 @@ All responses are JSON; errors are `{"error": "...", "message": "..."}`.
 \* Key = required when `MOE_API_KEY` is configured on the server, as
 `Authorization: Bearer <key>` or `x-api-key: <key>`. Without a key the
 response is `401 {"error":"unauthorized"}`. `GET /health` stays open.
-Request status reports `status`, `phase`, completed/total phase steps,
-elapsed time, and whether cancellation was requested. `DELETE` returns
-`202` for a running generation; cancellation takes effect at the next
-prefill or decode boundary. Finished request records remain available for
-up to five minutes.
+Request status reports phase/progress, terminal outcome (`completed`, `failed`,
+`cancelled`), HTTP status, error code, and whether cancellation can still be
+accepted. `DELETE` returns `202` for accepted active cancellation. Native
+cancellation propagates through forward passes, scratch operations, and expert
+I/O; disconnects are monitored during work. Before headers, cancellation returns
+HTTP 409 `request_cancelled`; an active SSE emits an explicit error and `[DONE]`.
+Finished records remain available for up to five minutes, subject to the
+512-record capacity. This is cooperative native cancellation, not a hard driver
+or CPU-kernel deadline or an external llama-server proxy guarantee. See
+[Native request cancellation](docs/REQUEST_CANCELLATION.md).
 
 ```bash
 # Chat (streaming)
@@ -344,8 +362,11 @@ results and the command that produced them.
 
 - **CPU dispatch:** portable baseline build with runtime AVX2 dispatch on
   Linux/macOS. The binary is safe on CPUs without AVX2. The MSVC build
-  still requires AVX2 (Haswell+); on a non-AVX2 machine it may fault
-  (SIGILL) — `moe_engine doctor` reports this.
+  requires AVX2, FMA, F16C, XSAVE, and OS-enabled XMM/YMM state. A separate
+  baseline Windows entrypoint checks those features before C++ engine
+  initialization, reports unsupported CPUs on stderr, and exits with code 1.
+  It does not add a scalar-only Windows build; `MOE_AVX2=0` cannot bypass the
+  compiled engine's ISA requirement. See [Windows CPU gate](docs/WINDOWS_CPU_GATE.md).
 - **AVX-512:** AVX-512 dot kernels exist for Q4_0/Q4_K/Q8_0, but they are
   **off by default**. On the VM where they were measured they were ~5×
   *slower* than AVX2 on prefill (287.6 vs 57.0 ms/forward), and they have
@@ -366,6 +387,10 @@ results and the command that produced them.
   **not** async I/O, io_uring, or DMA — older docs that said otherwise
   were wrong. The `bypass_io` / `direct_dma` keys in `moe_config.json`
   are legacy and do not change Linux I/O behaviour.
+- **MoE expert routing:** exact top-K by default, independent of cache residency.
+  Native `cache_route_epsilon > 0` explicitly opts into approximate cache-biased
+  substitutions, which can change outputs. `/health` reports the policy;
+  see [MoE routing contract](docs/MOE_ROUTING.md) for configuration and scope.
 - **Prefetch:** bounded background prefetch; cache-hit, read, wait, and
   latency figures in `/profile` and the UI are measured counters, not
   estimates.
@@ -374,13 +399,24 @@ results and the command that produced them.
 
 ## 8. Web UI
 
+Backend reliability status, verified real-model results, regression commands,
+and remaining advanced-engine work are documented in
+[Backend hardening and enhancement status](docs/BACKEND_HARDENING.md).
+Native inference now uses physical 16-token FP16 KV pages with shared block/byte
+admission limits and live slot/context configuration. Operational details and
+accounting boundaries are in [Paged KV memory and live limits](docs/KV_RUNTIME.md).
+Windows file I/O now uses owned cancel-and-drain completions, bounded prefetch,
+and measured `io` diagnostics in `/health`; see [Native I/O runtime](docs/IO_RUNTIME.md).
+
+
 Served by the engine itself at `http://127.0.0.1:8001/` — same origin, so
 the UI calls relative `/v1/*` and `/health` URLs. No separate frontend
 server is needed.
 
 - **Chat** — streaming chat with dual-channel reasoning, per-token
   telemetry, and model/slot info. Saved conversations keep their full
-  transcript while an LRU allocator assigns the engine's 64 KV cache slots;
+  transcript while an LRU allocator assigns slots within the engine's configured
+  `active_slots` limit (up to 64);
   an evicted conversation is replayed from its saved history on next use.
   Handles disconnects, cancellation, empty responses, malformed chunks,
   and server errors without hanging.

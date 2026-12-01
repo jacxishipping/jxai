@@ -30,6 +30,15 @@ export interface EngineHealth {
   format: string;
   active_slots: number;
   queued_requests: number;
+  runtime_limits?: {
+    allocation: string;
+    block_size_tokens: number;
+    active_slots: number;
+    max_context: number;
+    paged_attention_blocks: number;
+    kv_cache_memory_mb: number;
+    kv_cache_memory_bytes: number;
+  };
   hparams: {
     vocab_size: number;
     dim: number;
