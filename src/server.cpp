@@ -2505,7 +2505,38 @@ void HttpServer::process_client(uintptr_t client_sock, std::shared_ptr<RequestSt
     }
 
     // ------------------------------------------------------------------------
-    // 2. GET /profile
+    // 2. GET /v1/cortex — Live router-entropy SSE stream (unique to this engine)
+    // ------------------------------------------------------------------------
+    if (method == "GET" && path == "/v1/cortex") {
+        std::string sse_hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+        send_all(client_sock, sse_hdr.data(), sse_hdr.size());
+        send_all(client_sock, "event: connected\ndata: {\"status\":\"cortex_stream_active\"}\n\n", 53);
+        for (int poll = 0; poll < 600; ++poll) {
+            if (peer_disconnected(client_sock)) break;
+            auto snapshot = engine.cortex_snapshot();
+            if (!snapshot.layers.empty()) {
+                std::ostringstream ev;
+                ev << "event: cortex\ndata: {\"token_id\":" << snapshot.token_id
+                   << ",\"wall_ms\":" << snapshot.wall_ms
+                   << ",\"skipped\":" << snapshot.skipped_layers << ",\"layers\":[";
+                bool first = true;
+                for (const auto& cs : snapshot.layers) {
+                    if (!first) ev << ","; first = false;
+                    ev << "{\"l\":" << cs.layer
+                       << ",\"e\":" << std::fixed << std::setprecision(4) << cs.entropy
+                       << ",\"c\":" << cs.confidence
+                       << ",\"g\":" << cs.top2_gap << "}";
+                }
+                ev << "]}\n\n";
+                if (!send_all(client_sock, ev.str().data(), ev.str().size())) break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        return;
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. GET /profile
     // ------------------------------------------------------------------------
     if (method == "GET" && path == "/profile") {
         auto samples = engine.recent_profiles();
