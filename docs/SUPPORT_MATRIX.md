@@ -176,29 +176,17 @@ a slot does not silently share another slot's state.
 
 ## 8. Known limitations (do not present as supported)
 
-1. **Non-F32 norms/biases are ignored (F16 and BF16).** The forward pass
-   only applies F32 norms/biases. All-BF16/F16 SafeTensors models (e.g.
-   `qwen2moe-tiny`, `mixtral-tiny`) load with a stderr warning and run
-   with identity norms. Typical GGUF files keep norms as F32, so this
-   mainly bites all-half SafeTensors. Documented limitation, not a
-   silent success.
-2. **No batched prefill.** Requests serialize on `engine_mtx_`;
+1. **No batched prefill.** Requests serialize on `engine_mtx_`;
    throughput-bound matmul dominates (96% of prefill, 82% of decode).
    Batched prefill was assessed and deliberately not landed (ceiling
    ≈1.35×, needs a layer-loop rewrite with silent-corruption risk).
-3. **Tool calling is single-turn.** `tools` are accepted and parsed
-   (`<tool_call>` / `[TOOL_CALLS]` / bare JSON), but multi-turn `tool`
-   role / `tool_calls` history messages are not parsed from requests.
-   `parse_chat_messages` also drops any message whose `content` is empty
-   or null, so an assistant turn that only carries `tool_calls` never
-   reaches the template.
-4. **Qwen3 needs a large token budget.** Thinking consumes the budget;
+2. **Qwen3 needs a large token budget.** Thinking consumes the budget;
    `max_tokens ≤ 64` yields an empty answer. Use ≥ 128.
-5. **No trending-audio / no real video generation.** Reels built from
+3. **No trending-audio / no real video generation.** Reels built from
    stills are a product-level workaround, not an engine capability.
    (Not an engine limitation per se — recorded here so it is not
    claimed as one.)
-6. **Vulkan is detection-only.** Device query exists; no compute kernels
+4. **Vulkan is detection-only.** Device query exists; no compute kernels
    are implemented. Inference always runs on CPU (AVX2 + OpenMP). A GPU
    PC does not accelerate tokens today — use a smaller GGUF and all CPU
    cores (`OMP_NUM_THREADS`). The MSVC Windows build enables `/openmp`.
