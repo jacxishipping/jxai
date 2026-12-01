@@ -1,3 +1,5 @@
+#include "file_utils.h"
+#include "sha256.h"
 #include "gguf.h"
 #include "quant.h"
 #include <algorithm>
@@ -7,6 +9,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <limits>
 #include <set>
 #include <unordered_set>
 #ifndef _WIN32
@@ -22,7 +25,43 @@ ModelFile::~ModelFile() {
     close();
 }
 
+uint64_t ModelFile::total_file_size() const {
+    uint64_t total = file_size_;
+    for (const auto& shard : extra_shards_) {
+        if (shard.size > std::numeric_limits<uint64_t>::max() - total) {
+            return std::numeric_limits<uint64_t>::max();
+        }
+        total += shard.size;
+    }
+    return total;
+}
+
+std::string ModelFile::content_sha256() const {
+    std::lock_guard<std::mutex> lock(content_sha256_mutex_);
+    if (!content_sha256_cache_.empty()) return content_sha256_cache_;
+    if (!mapped_base_ || file_size_ == 0) return {};
+
+    Sha256 hash;
+    auto update_mapping = [&hash](const uint8_t* data, uint64_t size) {
+        if (!data && size != 0) return false;
+        constexpr uint64_t max_chunk = 4ull * 1024 * 1024;
+        for (uint64_t offset = 0; offset < size;) {
+            const size_t chunk = static_cast<size_t>((std::min)(max_chunk, size - offset));
+            hash.update(data + offset, chunk);
+            offset += chunk;
+        }
+        return true;
+    };
+    if (!update_mapping(mapped_base_, file_size_)) return {};
+    for (const auto& shard : extra_shards_) {
+        if (!update_mapping(shard.base, shard.size)) return {};
+    }
+    content_sha256_cache_ = hash.finish_hex();
+    return content_sha256_cache_;
+}
+
 void ModelFile::close() {
+    std::lock_guard<std::mutex> hash_lock(content_sha256_mutex_);
 #ifdef _WIN32
     if (mapped_base_) {
         UnmapViewOfFile(mapped_base_);
@@ -71,6 +110,9 @@ void ModelFile::close() {
     st_shard_count_ = 0;
     kv_end_offset_ = 0;
     file_size_ = 0;
+    path_.clear();
+    format_.clear();
+    content_sha256_cache_.clear();
 }
 
 namespace {
@@ -116,27 +158,27 @@ bool find_st_shard_group(const std::filesystem::path& dir, const std::string& pr
     out.clear();
     std::map<uint32_t, std::string> found;
     std::error_code ec;
-    if (!fs::is_directory(dir, ec) || ec) {
-        err_msg = "Cannot list directory for SafeTensors shards: " + dir.string();
+    if (!fs::is_directory(utf8_path(dir), ec) || ec) {
+        err_msg = "Cannot list directory for SafeTensors shards: " + path_utf8(dir);
         return false;
     }
-    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+    for (const auto& entry : fs::directory_iterator(utf8_path(dir), ec)) {
         if (ec) break;
-        std::string fn = entry.path().filename().string();
+        std::string fn = path_utf8(entry.path().filename());
         std::string p; uint32_t idx = 0, tot = 0;
         if (parse_st_shard_name(fn, p, idx, tot) && p == prefix && tot == total) {
-            found[idx] = entry.path().string();
+            found[idx] = path_utf8(entry.path());
         }
     }
     if (found.empty()) {
-        err_msg = "SafeTensors shard group '" + prefix + "' not found in " + dir.string();
+        err_msg = "SafeTensors shard group '" + prefix + "' not found in " + path_utf8(dir);
         return false;
     }
     for (uint32_t i = 1; i <= total; ++i) {
         auto it = found.find(i);
         if (it == found.end()) {
             err_msg = "Incomplete SafeTensors shard group '" + prefix + "': missing part " +
-                      std::to_string(i) + " of " + std::to_string(total) + " in " + dir.string();
+                      std::to_string(i) + " of " + std::to_string(total) + " in " + path_utf8(dir);
             return false;
         }
         out.push_back(it->second);
@@ -154,9 +196,9 @@ bool find_st_shard_group_in_dir(const std::string& dir, std::vector<std::string>
     out.clear();
     std::error_code ec;
     std::string prefix; uint32_t total = 0;
-    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+    for (const auto& entry : fs::directory_iterator(utf8_path(dir), ec)) {
         if (ec) break;
-        std::string fn = entry.path().filename().string();
+        std::string fn = path_utf8(entry.path().filename());
         std::string p; uint32_t idx = 0, tot = 0;
         if (parse_st_shard_name(fn, p, idx, tot) && idx == 1) {
             prefix = p; total = tot; break;
@@ -175,21 +217,21 @@ bool ModelFile::open(const std::string& path, std::string& err_msg) {
     // model-0000N-of-0000M.safetensors group, loads every shard.
     namespace fs = std::filesystem;
     std::error_code ec;
-    if (fs::is_directory(path, ec) && !ec) {
+    if (fs::is_directory(utf8_path(path), ec) && !ec) {
         std::vector<std::string> st_group;
         if (!find_st_shard_group_in_dir(path, st_group, err_msg)) return false;
         if (!st_group.empty()) return open_safetensors_group(st_group, err_msg);
-        fs::path single = fs::path(path) / "model.safetensors";
-        if (fs::exists(single, ec) && !ec) return open(single.string(), err_msg);
+        fs::path single = utf8_path(path) / "model.safetensors";
+        if (fs::exists(utf8_path(single), ec) && !ec) return open(path_utf8(single), err_msg);
         err_msg = "No model file found in directory: " + path +
                   " (expected model.safetensors or model-00001-of-*.safetensors)";
         return false;
     }
     {
         std::string prefix; uint32_t sidx = 0, stotal = 0;
-        std::string fname = fs::path(path).filename().string();
+        std::string fname = path_utf8(utf8_path(path).filename());
         if (parse_st_shard_name(fname, prefix, sidx, stotal)) {
-            fs::path dir = fs::path(path).parent_path();
+            fs::path dir = utf8_path(path).parent_path();
             if (dir.empty()) dir = ".";
             std::vector<std::string> st_group;
             if (!find_st_shard_group(dir, prefix, stotal, st_group, err_msg)) return false;
@@ -200,10 +242,10 @@ bool ModelFile::open(const std::string& path, std::string& err_msg) {
     path_ = path;
 
 #ifdef _WIN32
-    file_handle_ = CreateFileA(
-        path.c_str(),
+    file_handle_ = CreateFileW(
+        utf8_path(path).c_str(),
         GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        FILE_SHARE_READ,
         nullptr,
         OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL,
@@ -222,7 +264,7 @@ bool ModelFile::open(const std::string& path, std::string& err_msg) {
     }
     file_size_ = static_cast<uint64_t>(sz.QuadPart);
 
-    map_handle_ = CreateFileMappingA(file_handle_, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    map_handle_ = CreateFileMappingW(file_handle_, nullptr, PAGE_READONLY, 0, 0, nullptr);
     if (!map_handle_) {
         err_msg = "CreateFileMapping failed for: " + path;
         close();
@@ -337,8 +379,8 @@ bool ModelFile::open_safetensors_group(const std::vector<std::string>& shard_pat
     for (size_t i = 0; i < shard_paths.size(); ++i) {
         const std::string& sp = shard_paths[i];
 #ifdef _WIN32
-        HANDLE fh = CreateFileA(sp.c_str(), GENERIC_READ,
-                                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+        HANDLE fh = CreateFileW(utf8_path(sp).c_str(), GENERIC_READ,
+                                FILE_SHARE_READ, nullptr,
                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (fh == INVALID_HANDLE_VALUE) {
             err_msg = "Failed to open SafeTensors shard: " + sp;
@@ -350,7 +392,7 @@ bool ModelFile::open_safetensors_group(const std::vector<std::string>& shard_pat
             err_msg = "Invalid or empty SafeTensors shard: " + sp;
             return false;
         }
-        HANDLE mh = CreateFileMappingA(fh, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        HANDLE mh = CreateFileMappingW(fh, nullptr, PAGE_READONLY, 0, 0, nullptr);
         if (!mh) {
             CloseHandle(fh);
             err_msg = "CreateFileMapping failed for SafeTensors shard: " + sp;
@@ -1429,19 +1471,19 @@ bool ModelFile::parse_safetensors_shard(const uint8_t* base, uint64_t size,
 // found, and open() treats that as "load without config", not an error.
 bool ModelFile::load_safetensors_config() {
     namespace fs = std::filesystem;
-    fs::path dir = fs::path(path_).parent_path();
+    fs::path dir = utf8_path(path_).parent_path();
     std::error_code ec;
 
     fs::path tok_path = dir / "tokenizer.json";
-    if (fs::exists(tok_path, ec) && !ec) {
-        tokenizer_path_ = tok_path.string();
+    if (fs::exists(utf8_path(tok_path), ec) && !ec) {
+        tokenizer_path_ = path_utf8(tok_path);
         std::cout << "[SAFETENSORS] tokenizer.json found: " << tokenizer_path_
                   << " (parsing it belongs to the tokenizer layer).\n";
     }
 
     fs::path cfg_path = dir / "config.json";
-    if (!fs::exists(cfg_path, ec) || ec) return false;
-    std::ifstream in(cfg_path);
+    if (!fs::exists(utf8_path(cfg_path), ec) || ec) return false;
+    std::ifstream in(utf8_path(cfg_path));
     if (!in) return false;
     std::string json((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     if (json.empty()) return false;
@@ -1565,7 +1607,7 @@ bool ModelFile::load_safetensors_config() {
     }
 
     detected_arch_ = arch;
-    config_path_ = cfg_path.string();
+    config_path_ = path_utf8(cfg_path);
     config_loaded_ = true;
     std::cout << "[SAFETENSORS] config.json loaded: arch=" << arch
               << " layers=" << static_cast<uint32_t>(layers)
@@ -2035,7 +2077,7 @@ bool merge_gguf_files(const std::vector<std::string>& shard_paths,
     }
     std::error_code ec;
     for (const auto& s : shard_paths) {
-        if (fs::equivalent(fs::path(s), fs::path(out_path), ec) && !ec) {
+        if (fs::equivalent(utf8_path(s), utf8_path(out_path), ec) && !ec) {
             err_msg = "Output path must differ from the input shards: " + out_path;
             return false;
         }
@@ -2056,7 +2098,7 @@ bool merge_gguf_files(const std::vector<std::string>& shard_paths,
     for (size_t si = 0; si < shard_paths.size(); ++si) {
         const std::string& sp = shard_paths[si];
         // Header first (exact version / counts, before the ModelFile parse).
-        std::ifstream in(sp, std::ios::binary);
+        std::ifstream in(utf8_path(sp), std::ios::binary);
         if (!in) {
             err_msg = "Cannot open GGUF shard: " + sp;
             return false;
@@ -2202,16 +2244,16 @@ bool merge_gguf_files(const std::vector<std::string>& shard_paths,
         cursor = ot.new_offset + ot.byte_size;
     }
 
-    fs::path out_p(out_path);
+    fs::path out_p(utf8_path(out_path));
     if (out_p.has_parent_path()) {
-        fs::create_directories(out_p.parent_path(), ec);
+        fs::create_directories(utf8_path(out_p.parent_path()), ec);
         if (ec) {
-            err_msg = "Cannot create output directory: " + out_p.parent_path().string();
+            err_msg = "Cannot create output directory: " + path_utf8(out_p.parent_path());
             return false;
         }
     }
     {
-        std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
+        std::ofstream out(utf8_path(out_path), std::ios::binary | std::ios::trunc);
         if (!out) {
             err_msg = "Cannot open output file for writing: " + out_path;
             return false;
@@ -2260,7 +2302,7 @@ bool merge_gguf_files(const std::vector<std::string>& shard_paths,
         if (!out) {
             err_msg = "Write failed while merging to " + out_path;
             out.close();
-            fs::remove(out_path, ec);
+            fs::remove(utf8_path(out_path), ec);
             return false;
         }
     }
@@ -2270,14 +2312,14 @@ bool merge_gguf_files(const std::vector<std::string>& shard_paths,
     std::string verr;
     if (!merged.open(out_path, verr)) {
         err_msg = "Merged file failed to re-open: " + verr;
-        fs::remove(out_path, ec);
+        fs::remove(utf8_path(out_path), ec);
         return false;
     }
     if (merged.tensor_names().size() != total_tensors) {
         err_msg = "Merged file tensor count mismatch (" +
                   std::to_string(merged.tensor_names().size()) + " vs " +
                   std::to_string(total_tensors) + ")";
-        fs::remove(out_path, ec);
+        fs::remove(utf8_path(out_path), ec);
         return false;
     }
     auto check_tensor = [&](const OutTensor& ot) {
@@ -2292,7 +2334,7 @@ bool merge_gguf_files(const std::vector<std::string>& shard_paths,
             !check_tensor(out_tensors[out_tensors.size() / 2]) ||
             !check_tensor(out_tensors.back())) {
             err_msg = "Merged file byte verification failed (tensor data mismatch)";
-            fs::remove(out_path, ec);
+            fs::remove(utf8_path(out_path), ec);
             return false;
         }
     }
@@ -2382,7 +2424,7 @@ bool quantize_gguf_file(const std::string& in_path, GGMLType target_type,
         return false;
     }
     std::error_code ec;
-    if (fs::equivalent(fs::path(in_path), fs::path(out_path), ec) && !ec) {
+    if (fs::equivalent(utf8_path(in_path), utf8_path(out_path), ec) && !ec) {
         err_msg = "Output path must differ from the input file: " + out_path;
         return false;
     }
@@ -2391,7 +2433,7 @@ bool quantize_gguf_file(const std::string& in_path, GGMLType target_type,
     uint32_t version = 0;
     uint64_t n_tensors = 0, n_kv = 0;
     {
-        std::ifstream in(in_path, std::ios::binary);
+        std::ifstream in(utf8_path(in_path), std::ios::binary);
         if (!in) {
             err_msg = "Cannot open GGUF file: " + in_path;
             return false;
@@ -2547,16 +2589,16 @@ bool quantize_gguf_file(const std::string& in_path, GGMLType target_type,
         cursor = ot.new_offset + ot.byte_size;
     }
 
-    fs::path out_p(out_path);
+    fs::path out_p(utf8_path(out_path));
     if (out_p.has_parent_path()) {
-        fs::create_directories(out_p.parent_path(), ec);
+        fs::create_directories(utf8_path(out_p.parent_path()), ec);
         if (ec) {
-            err_msg = "Cannot create output directory: " + out_p.parent_path().string();
+            err_msg = "Cannot create output directory: " + path_utf8(out_p.parent_path());
             return false;
         }
     }
     {
-        std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
+        std::ofstream out(utf8_path(out_path), std::ios::binary | std::ios::trunc);
         if (!out) {
             err_msg = "Cannot open output file for writing: " + out_path;
             return false;
@@ -2602,7 +2644,7 @@ bool quantize_gguf_file(const std::string& in_path, GGMLType target_type,
         if (!out) {
             err_msg = "Write failed while quantizing to " + out_path;
             out.close();
-            fs::remove(out_path, ec);
+            fs::remove(utf8_path(out_path), ec);
             return false;
         }
     }
@@ -2612,19 +2654,19 @@ bool quantize_gguf_file(const std::string& in_path, GGMLType target_type,
     std::string verr;
     if (!check.open(out_path, verr)) {
         err_msg = "Quantized file failed to re-open: " + verr;
-        fs::remove(out_path, ec);
+        fs::remove(utf8_path(out_path), ec);
         return false;
     }
     if (check.tensor_names().size() != n_tensors) {
         err_msg = "Quantized file tensor count mismatch";
-        fs::remove(out_path, ec);
+        fs::remove(utf8_path(out_path), ec);
         return false;
     }
     for (const auto& ot : out_tensors) {
         const TensorDescriptor* td = check.find_tensor(ot.name);
         if (!td || td->type != ot.type || td->byte_size != ot.byte_size) {
             err_msg = "Quantized file verification failed for tensor: " + ot.name;
-            fs::remove(out_path, ec);
+            fs::remove(utf8_path(out_path), ec);
             return false;
         }
     }
@@ -2640,4 +2682,3 @@ bool quantize_gguf_file(const std::string& in_path, GGMLType target_type,
 }
 
 } // namespace moe
-

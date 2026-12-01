@@ -1,3 +1,4 @@
+#include "file_utils.h"
 #include "model_forge.h"
 #include "gguf.h"
 #include "quant.h"
@@ -183,14 +184,15 @@ bool forge_moe_gguf_model(const std::string& output_path, std::string& err_msg) 
         tensors.push_back(std::move(pt));
     };
 
-    // Use orthogonal standard basis vectors (e_i) for the first dim tokens
-    // and distinct Walsh/Hadamard style vectors for the rest
     std::vector<std::vector<float>> basis(vocab_size, std::vector<float>(dim, 0.0f));
-    for (uint32_t t = 0; t < vocab_size; ++t) {
-        uint32_t primary = t % dim;
-        uint32_t secondary = (t * 7 + 13) % dim;
-        basis[t][primary] = 0.92f;
-        basis[t][secondary] = 0.38f;
+    for (uint32_t token = 0; token < vocab_size; ++token) {
+        if (token == 5) basis[token][1] = 1.0f;
+        else if (token == 6) basis[token][2] = 1.0f;
+        else if (token >= 263 && token <= 315) basis[token][3 + token - 263] = 1.0f;
+        else {
+            basis[token][0] = 0.92f;
+            basis[token][64 + (token * 7 + 13) % 64] = 0.38f;
+        }
     }
 
     // 1. token_embd.weight [dim, vocab_size]
@@ -270,11 +272,19 @@ bool forge_moe_gguf_model(const std::string& output_path, std::string& err_msg) 
     };
 
     std::vector<float> lm_head(static_cast<size_t>(vocab_size) * dim, 0.0f);
-    for (uint32_t prev = 0; prev < vocab_size; ++prev) {
-        uint32_t nxt = next_token_in_chain(prev);
-        // Place row `nxt` in alignment with basis of `prev`
-        for (uint32_t d = 0; d < dim; ++d) {
-            lm_head[static_cast<size_t>(nxt) * dim + d] += 25.0f * basis[prev][d];
+    std::vector<uint32_t> source_counts(vocab_size, 0);
+    for (uint32_t previous = 0; previous < vocab_size; ++previous) {
+        const uint32_t next = next_token_in_chain(previous);
+        ++source_counts[next];
+        for (uint32_t dimension = 0; dimension < dim; ++dimension) {
+            lm_head[static_cast<size_t>(next) * dim + dimension] += 25.0f * basis[previous][dimension];
+        }
+    }
+    for (uint32_t token = 0; token < vocab_size; ++token) {
+        if (source_counts[token] <= 1) continue;
+        const float scale = 1.0f / static_cast<float>(source_counts[token]);
+        for (uint32_t dimension = 0; dimension < dim; ++dimension) {
+            lm_head[static_cast<size_t>(token) * dim + dimension] *= scale;
         }
     }
 
@@ -328,7 +338,7 @@ bool forge_moe_gguf_model(const std::string& output_path, std::string& err_msg) 
         w.write_bytes(pt.data.data(), pt.data.size());
     }
 
-    std::ofstream ofs(output_path, std::ios::binary);
+    std::ofstream ofs(utf8_path(output_path), std::ios::binary);
     if (!ofs) {
         err_msg = "Failed to open output path: " + output_path;
         return false;
@@ -359,7 +369,7 @@ bool forge_moe_safetensors_model(const std::string& output_path, std::string& er
     while (header.size() % 8 != 0) header.push_back(' ');
 
     uint64_t hlen = header.size();
-    std::ofstream ofs(output_path, std::ios::binary);
+    std::ofstream ofs(utf8_path(output_path), std::ios::binary);
     if (!ofs) {
         err_msg = "Failed to open SafeTensors output path: " + output_path;
         return false;

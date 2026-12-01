@@ -35,9 +35,9 @@ public:
         uint32_t height,
         uint32_t steps,
         float guidance_scale,
-        uint64_t seed
+        uint64_t seed,
+        std::stop_token cancellation = {}
     );
 };
 
 } // namespace moe
-

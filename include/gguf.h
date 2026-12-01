@@ -71,6 +71,8 @@ public:
     const std::string& path() const { return path_; }
     const std::string& format() const { return format_; } // "GGUFv3" or "SafeTensors"
     uint64_t file_size() const { return file_size_; }
+    uint64_t total_file_size() const;
+    std::string content_sha256() const;
     uint64_t data_section_offset() const { return data_offset_; }
 
     const std::unordered_map<std::string, GGUFValue>& metadata() const { return metadata_; }
@@ -221,6 +223,8 @@ private:
     };
     std::vector<ShardMapping> extra_shards_;
     uint32_t st_shard_count_ = 0;
+    mutable std::mutex content_sha256_mutex_;
+    mutable std::string content_sha256_cache_;
     // Owned packed MoE expert buffers (see pack_safetensors_experts()).
     // deque: element addresses never move, so TensorDescriptor::mapped_ptr
     // values pointing into them stay valid while the ModelFile is open.
@@ -261,4 +265,3 @@ bool quantize_gguf_file(const std::string& in_path, GGMLType target_type,
 bool parse_quant_type_name(const std::string& name, GGMLType& out);
 
 } // namespace moe
-

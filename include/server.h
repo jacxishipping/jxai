@@ -5,9 +5,11 @@
 #include <string>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <thread>
 
 namespace moe {
 
@@ -78,14 +80,15 @@ bool validate_server_config(int paged_blocks, int active_slots, int max_context,
 // Resolve `rel` under `root` without escaping the root. Rejects empty
 // paths, `..` segments, and absolute / drive-rooted `rel` (so a request
 // like `//etc/passwd` cannot replace the join root). On success `out`
-// is the lexically-normalized absolute path under `root`. Pure helper —
-// does not touch the filesystem (so unit tests need no disk layout).
+// is the canonical absolute path under `root`. Existing symlinks and
+// Windows junctions are resolved before checking containment.
 bool resolve_under_root(const std::string& root, const std::string& rel,
                         std::string& out);
 
 class HttpServer {
 public:
     HttpServer(MoETransformerEngine& engine, const std::string& web_root = "web/dist");
+    HttpServer(std::shared_ptr<MoETransformerEngine> engine, const std::string& web_root = "web/dist");
     ~HttpServer();
 
     // Hybrid: forward OpenAI chat/completions (and related) to an upstream
@@ -106,6 +109,16 @@ private:
     struct RequestState {
         std::string id;
         std::atomic<bool> cancel_requested{false};
+        std::stop_source cancellation;
+        uintptr_t socket = ~static_cast<uintptr_t>(0);
+        bool watch_disconnect = false;
+        bool accepting_cancellation = true;
+        int http_status = 0;
+        std::string error;
+        void cancel() noexcept {
+            cancel_requested = true;
+            cancellation.request_stop();
+        }
         std::mutex mutex;
         std::string status = "running";
         std::string phase = "accepted";
@@ -115,7 +128,9 @@ private:
     };
 
     void handle_client(uintptr_t client_sock);
-    std::shared_ptr<RequestState> register_request(const std::string& id);
+    void process_client(uintptr_t client_sock, std::shared_ptr<RequestState>& request_state);
+    void monitor_cancellation(std::stop_token stop);
+    std::shared_ptr<RequestState> register_request(const std::string& id, uintptr_t socket);
     std::shared_ptr<RequestState> find_request(const std::string& id);
     void update_request_progress(const std::shared_ptr<RequestState>& request,
                                  const char* phase, uint32_t completed, uint32_t total);
@@ -125,7 +140,10 @@ private:
                         const std::string& path, const std::string& headers,
                         const std::string& body);
 
-    MoETransformerEngine& engine_;
+    std::atomic<std::shared_ptr<MoETransformerEngine>> engine_;
+    std::mutex model_load_mutex_;
+    std::mutex workers_mutex_;
+    std::condition_variable workers_cv_;
     std::string web_root_;
     uint16_t port_ = 8000;
     std::string host_ = "127.0.0.1";
@@ -138,6 +156,8 @@ private:
     std::atomic<bool> running_{false};
     // Includes accepted connections reserved for a worker and active workers.
     std::atomic<uint32_t> active_requests_{0};
+    std::mutex stop_mutex_;
+    std::jthread cancellation_monitor_;
     std::mutex requests_mutex_;
     std::unordered_map<std::string, std::shared_ptr<RequestState>> requests_;
     // One mutex per user KV slot (0-63). generate_stream() reuses a slot's
@@ -160,4 +180,3 @@ private:
 };
 
 } // namespace moe
-

@@ -90,8 +90,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         body: JSON.stringify({
           temperature: localSampler.temperature,
           top_p: localSampler.top_p,
-          speculative_draft_tokens: localSampler.draft_tokens,
-          max_context: health?.hparams.max_seq_len ?? 32768
+          speculative_draft_tokens: localSampler.draft_tokens
         })
       });
     } catch {

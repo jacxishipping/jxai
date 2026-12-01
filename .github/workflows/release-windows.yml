@@ -25,6 +25,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -32,10 +36,16 @@ jobs:
           cache-dependency-path: web/package-lock.json
 
       - name: Configure (MSVC Release)
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+        run: cmake -S . -B build -A x64 -DCMAKE_SYSTEM_VERSION=10.0.26100.0
 
-      - name: Build moe_engine + moe_studio
-        run: cmake --build build --config Release --parallel --target moe_engine moe_studio
+      - name: Build engine and native Windows 11 Studio
+        run: cmake --build build --config Release --parallel --target moe_engine jxai_studio pilot_io_tests isa_guard_tests isa_startup_0_tests isa_startup_1_tests verification_contract_tests tier_routing_tests inference_scheduler_tests inference_cancellation_tests
+
+      - name: Windows IOCP lifecycle and cancellation tests
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Studio core tests
+        run: dotnet run --project tests/Windows.Core.Tests/Windows.Core.Tests.csproj --configuration Release
 
       - name: Smoke moe_engine.exe
         shell: pwsh
@@ -43,6 +53,18 @@ jobs:
           $exe = if (Test-Path build/Release/moe_engine.exe) { "build/Release/moe_engine.exe" } else { "build/moe_engine.exe" }
           & $exe test
           if ($LASTEXITCODE -ne 0) { throw "moe_engine test failed ($LASTEXITCODE)" }
+
+      - name: Native Windows Studio smoke test
+        shell: pwsh
+        run: pwsh -File scripts/test_windows_studio.ps1
+
+      - name: Native HTTP security and concurrency regressions
+        shell: pwsh
+        run: |
+          $env:MOE_ENGINE_BIN = (Resolve-Path build/Release/moe_engine.exe).Path
+          $env:MOE_REQUIRE_NATIVE_TESTS = '1'
+          python -m unittest discover -s tests -p test_native_server.py -v
+          if ($LASTEXITCODE -ne 0) { throw 'Native HTTP regression tests failed.' }
 
       - name: Build web UI
         working-directory: web
@@ -89,7 +111,7 @@ jobs:
           body: |
             ## Windows x64 package
 
-            Prebuilt `moe_engine.exe` + `moe_studio.exe` + web UI.
+            Native Windows 11 WinUI 3 Studio + inference engine. App runtimes are bundled.
 
             1. Download **jxai-windows-x64.zip**
             2. Unzip

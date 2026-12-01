@@ -124,7 +124,7 @@ Validated in the sampler/transformer layer (`validate_sampler_config`,
 | `max_new_tokens` | ≤ 16,384. Larger → rejected (no tokens). |
 | Draft tokens (speculative) | ≤ 64. More, or an out-of-vocab draft token, → empty verification result (draft not accepted). |
 | Empty logits | Generation stops (no token-0 loop). All-NaN logits → token 0. |
-| Cancellation | `on_token` returning false stops the run; the decoder-tail flush is suppressed after a cancel (Test 1f asserts exactly one callback invocation). HTTP callers can also cancel with `DELETE /v1/requests/{id}` and inspect phase/progress with `GET`; disconnected streams stop at a generation boundary. |
+| Cancellation | Native request tokens propagate through admission, forward passes, scratch operations, and expert I/O. Disconnects are monitored during work; cancellation returns HTTP 409 or an explicit SSE error after headers. Callback-only stopping remains supported. See [request cancellation](REQUEST_CANCELLATION.md) for tested scope and limitations. |
 | Seed | `SamplerConfig.seed` (default 42); per-thread RNG, seeded lazily. |
 
 Server-side validation also exists in `src/server.cpp`
@@ -210,10 +210,10 @@ a slot does not silently share another slot's state.
 9. **No default model in a clean clone.** `models/real/` is gitignored;
    live web API tests and `./start_jxai.sh` need a downloaded GGUF (or
    `MOE_MODEL`). There is no auto-pull on first launch.
-10. **Desktop UI config still defaults to `models/test_qwen.gguf`**
-    (`desktop/src/main_win.cpp` `SystemConfigUI`). Windows `.bat`
-    launchers refuse that toy; the desktop shell's config reset path
-    still names it.
+10. **Windows desktop requires Windows 11 x64 (build 22000+)**.
+    The native WinUI 3 replacement has no toy-model default and requires
+    an explicitly selected GGUF or an already-running engine. Windows 10
+    and the legacy Direct2D/Tauri desktop clients are no longer supported.
 
 ### Fixed (kept for audit trail)
 
@@ -224,7 +224,7 @@ a slot does not silently share another slot's state.
   slots `[0, 63]` (server returns 400; engine rejects out-of-range).
 - **GitHub Actions CI** — `.github/workflows/ci.yml` runs
   `moe_engine test` and `cd web && npm test` on Linux, plus an MSVC
-  Windows job that builds `moe_engine.exe` / `moe_studio.exe`, packages
+  Windows job that builds `moe_engine.exe` / native `Jxai.Studio.exe`, packages
   `jxai-windows-x64.zip`, and uploads it as a CI artifact. Tagged `v*`
   pushes (and the *Windows release* workflow) publish the same zip to
   GitHub Releases.

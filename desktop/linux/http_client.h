@@ -1,6 +1,6 @@
 #pragma once
 // POSIX HTTP + SSE client for the JXAI native engine.
-// Mirrors desktop/src/api_client.h without WinSock.
+// Portable HTTP client for the native engine, without WinSock.
 
 #include <arpa/inet.h>
 #include <fcntl.h>
