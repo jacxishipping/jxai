@@ -1869,8 +1869,23 @@ std::string format_chat_messages(
     if (is_llama) {
         name = "llama3";
         for (const auto& m : use_msgs) {
-            out << "<|start_header_id|>" << m.role << "<|end_header_id|>\n\n"
-                << m.content << "<|eot_id|>";
+            if (m.role == "tool") {
+                // Llama3 uses ipython role for tool results
+                out << "<|start_header_id|>ipython<|end_header_id|>\n\n"
+                    << m.content << "<|eot_id|>";
+            } else if (m.role == "assistant" && !m.tool_calls.empty()) {
+                // Assistant tool_calls: render the function call text
+                std::string tc_text;
+                for (size_t ti = 0; ti < m.tool_calls.size(); ++ti) {
+                    if (ti > 0) tc_text += "\n";
+                    tc_text += "{\"name\": \"" + m.tool_calls[ti].name + "\", \"arguments\": " + m.tool_calls[ti].arguments_json + "}";
+                }
+                out << "<|start_header_id|>assistant<|end_header_id|>\n\n"
+                    << tc_text << "<|eot_id|>";
+            } else {
+                out << "<|start_header_id|>" << m.role << "<|end_header_id|>\n\n"
+                    << m.content << "<|eot_id|>";
+            }
         }
         if (add_generation_prompt) out << "<|start_header_id|>assistant<|end_header_id|>\n\n";
     } else if (is_mistral) {
@@ -1884,7 +1899,19 @@ std::string format_chat_messages(
                 sys.clear();
                 out << m.content << " [/INST]";
             } else if (m.role == "assistant") {
-                out << " " << m.content << "</s>";
+                if (!m.tool_calls.empty()) {
+                    out << " [TOOL_CALLS] [";
+                    for (size_t ti = 0; ti < m.tool_calls.size(); ++ti) {
+                        if (ti > 0) out << ",";
+                        out << "{\"name\": \"" << m.tool_calls[ti].name << "\", \"arguments\": " << m.tool_calls[ti].arguments_json << "}";
+                    }
+                    out << "]</s>";
+                } else {
+                    out << " " << m.content << "</s>";
+                }
+            } else if (m.role == "tool") {
+                // Tool result rendered as a user continuation in Mistral
+                out << "[INST] " << m.content << " [/INST]";
             } else {
                 out << "[INST] " << m.content << " [/INST]";
             }
@@ -1904,6 +1931,7 @@ std::string format_chat_messages(
             for (const auto& m : use_msgs) {
                 if (m.role == "user") out << "<|user|>\n" << m.content << "\n";
                 else if (m.role == "assistant") out << "<|assistant|>\n" << m.content << "\n";
+                else if (m.role == "tool") out << "<|user|>\n" << m.content << "\n";
                 else out << "<|user|>\n" << m.content << "\n";
             }
             if (add_generation_prompt) out << "<|assistant|>\n";
@@ -1912,6 +1940,7 @@ std::string format_chat_messages(
                 if (m.role == "system") out << "<|system|>\n" << m.content << "<|end|>\n";
                 else if (m.role == "user") out << "<|user|>\n" << m.content << "<|end|>\n";
                 else if (m.role == "assistant") out << "<|assistant|>\n" << m.content << "<|end|>\n";
+                else if (m.role == "tool") out << "<|user|>\n" << m.content << "<|end|>\n";
                 else out << "<|user|>\n" << m.content << "<|end|>\n";
             }
             if (add_generation_prompt) out << "<|assistant|>\n";
@@ -2190,14 +2219,23 @@ bool MoETransformerEngine::bind_tensors(std::string& err_msg) {
     hp_.kv_cache_capacity = std::min<uint32_t>(hp_.max_seq_len, 262144);
 
     out_norm_ = model_file_.find_tensor("output_norm.weight");
+    if (out_norm_ && out_norm_->type != GGMLType::F32) {
+        uint64_t numel = 1;
+        for (uint32_t d = 0; d < out_norm_->n_dims; ++d) numel *= out_norm_->dims[d];
+        if (numel > 0 && numel <= 65536 * 1024) {
+            std::vector<float> f32_buf(static_cast<size_t>(numel));
+            dequantize_row(out_norm_->type, out_norm_->mapped_ptr, f32_buf.data(), static_cast<int64_t>(numel));
+            std::cerr << "[BIND] Converted output_norm.weight from " << ggml_type_name(out_norm_->type)
+                      << " to F32 (" << numel << " elements).\n";
+            converted_norms_.push_back(std::move(f32_buf));
+            const_cast<TensorDescriptor*>(out_norm_)->type = GGMLType::F32;
+            const_cast<TensorDescriptor*>(out_norm_)->mapped_ptr = converted_norms_.back().data();
+        }
+    }
     lm_head_  = model_file_.find_tensor("output.weight");
     if (!lm_head_) lm_head_ = tok_emb_; // weight-tied fallback
     // Output norm / LM head: the LM-head matmul trusts vocab_size x dim.
     if (!validate_bound_tensor(out_norm_, "output_norm.weight", hp_.dim, err_msg)) return false;
-    if (out_norm_ && out_norm_->type != GGMLType::F32) {
-        std::cerr << "[BIND] WARNING: output_norm.weight is " << ggml_type_name(out_norm_->type)
-                  << ", not F32 — forward ignores non-F32 norms.\n";
-    }
     if (lm_head_ && lm_head_ != tok_emb_) {
         if (!validate_bound_tensor(lm_head_, "output.weight", 0, err_msg)) return false;
         if (lm_head_->n_dims != 2 || lm_head_->dims[0] != hp_.dim ||
@@ -2349,24 +2387,37 @@ bool MoETransformerEngine::bind_tensors(std::string& err_msg) {
             return false;
         }
         {
-            auto warn_non_f32 = [&](const TensorDescriptor* td, const char* name) {
-                if (td && td->type != GGMLType::F32) {
-                    std::cerr << "[BIND] WARNING: layer " << l << " " << name << " is "
-                              << ggml_type_name(td->type) << ", not F32 — forward ignores "
-                              << "non-F32 norms/biases, so this weight has no effect.\n";
-                }
+            auto convert_to_f32 = [&](const TensorDescriptor** td_ptr, const char* name, uint64_t expected_elements) {
+                const TensorDescriptor* td = *td_ptr;
+                if (!td || td->type == GGMLType::F32) return;
+                // Dequantize non-F32 norm/bias tensor into a float buffer
+                // owned by the engine, then update the tensor descriptor so
+                // the forward pass sees F32 data.
+                uint64_t numel = 1;
+                for (uint32_t d = 0; d < td->n_dims; ++d) numel *= td->dims[d];
+                if (expected_elements != 0 && numel > expected_elements) numel = expected_elements;
+                if (numel == 0 || numel > 65536 * 1024) return; // sanity
+                std::vector<float> f32_buf(static_cast<size_t>(numel));
+                dequantize_row(td->type, td->mapped_ptr, f32_buf.data(), static_cast<int64_t>(numel));
+                std::cerr << "[BIND] Converted " << name << " from " << ggml_type_name(td->type)
+                          << " to F32 (" << numel << " elements).\n";
+                // Store the buffer in the engine's lifetime list
+                this->converted_norms_.push_back(std::move(f32_buf));
+                // Update the tensor descriptor to point to the new F32 data
+                const_cast<TensorDescriptor*>(td)->type = GGMLType::F32;
+                const_cast<TensorDescriptor*>(td)->mapped_ptr = this->converted_norms_.back().data();
             };
-            warn_non_f32(lw.attn_norm, "attn_norm.weight");
-            warn_non_f32(lw.ffn_norm, "ffn_norm.weight");
-            warn_non_f32(lw.post_attn_norm, "post_attention_norm.weight");
-            warn_non_f32(lw.post_ffw_norm, "post_ffw_norm.weight");
-            warn_non_f32(lw.post_norm, "post_norm.weight");
-            warn_non_f32(lw.attn_q_norm, "attn_q_norm.weight");
-            warn_non_f32(lw.attn_k_norm, "attn_k_norm.weight");
-            warn_non_f32(lw.bq, "attn_q.bias");
-            warn_non_f32(lw.bk, "attn_k.bias");
-            warn_non_f32(lw.bv, "attn_v.bias");
-            warn_non_f32(lw.bo, "attn_output.bias");
+            convert_to_f32(&lw.attn_norm, "attn_norm.weight", hp_.dim);
+            convert_to_f32(&lw.ffn_norm, "ffn_norm.weight", hp_.dim);
+            convert_to_f32(&lw.post_attn_norm, "post_attention_norm.weight", hp_.dim);
+            convert_to_f32(&lw.post_ffw_norm, "post_ffw_norm.weight", hp_.dim);
+            convert_to_f32(&lw.post_norm, "post_norm.weight", hp_.dim);
+            convert_to_f32(&lw.attn_q_norm, "attn_q_norm.weight", lw.head_dim);
+            convert_to_f32(&lw.attn_k_norm, "attn_k_norm.weight", lw.head_dim);
+            convert_to_f32(&lw.bq, "attn_q.bias", lw.q_dim);
+            convert_to_f32(&lw.bk, "attn_k.bias", lw.kv_dim);
+            convert_to_f32(&lw.bv, "attn_v.bias", lw.kv_dim);
+            convert_to_f32(&lw.bo, "attn_output.bias", hp_.dim);
         }
 
         if (l < first_shared_kv) {
