@@ -4414,7 +4414,7 @@ void matmul_quant_f32(
     }
 
 #if defined(_OPENMP)
-    #pragma omp parallel for if(rows >= 64) schedule(static)
+    #pragma omp parallel for if(rows >= 16) schedule(static)
 #endif
     for (int64_t r = 0; r < rows; ++r) {
         // Prefetch weight rows ahead — large LM-heads (vocab≈150k) and
@@ -4456,7 +4456,7 @@ void matmul_qkv_quant_f32(
     const int64_t k_end = q_end + (Wk ? k_rows : 0);
 
 #if defined(_OPENMP)
-    #pragma omp parallel for if(total_rows >= 64) schedule(static)
+    #pragma omp parallel for if(total_rows >= 16) schedule(static)
 #endif
     for (int64_t idx = 0; idx < total_rows; ++idx) {
         // Prefetch the weight row ~8 ahead within the same Q/K/V band.
@@ -4505,7 +4505,7 @@ void matmul_swiglu_quant_f32(
     }
 
 #if defined(_OPENMP)
-    #pragma omp parallel for if(exp_dim >= 64) schedule(static)
+    #pragma omp parallel for if(exp_dim >= 16) schedule(static)
 #endif
     for (int64_t r = 0; r < exp_dim; ++r) {
         if (r + 8 < exp_dim) {

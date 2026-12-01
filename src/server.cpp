@@ -1063,8 +1063,9 @@ std::vector<std::string> extract_json_string_array(const std::string& body,
 // Roles/contents come from each message object's own depth-1 fields, so a
 // "role" string embedded in message content cannot smuggle a role. Content
 // may also be an array of parts ({"type":"text","text":"..."}) — the text
-// parts are concatenated. Returns an empty vector when there is no usable
-// messages array.
+// parts are concatenated. Supports tool_calls on assistant messages and
+// tool_call_id on tool-role messages for multi-turn tool use. Returns an
+// empty vector when there is no usable messages array.
 std::vector<ChatMessage> parse_chat_messages(const std::string& body) {
     std::vector<ChatMessage> msgs;
     JsonValue root;
@@ -1077,20 +1078,65 @@ std::vector<ChatMessage> parse_chat_messages(const std::string& body) {
         if (const JsonValue* r = el.find("role")) {
             if (r->type == JsonValue::kString && !r->str.empty()) role = r->str;
         }
-        std::string content;
+        ChatMessage msg;
+        msg.role = role;
+
+        // Extract content (may be null for assistant tool_calls messages)
         if (const JsonValue* c = el.find("content")) {
             if (c->type == JsonValue::kString) {
-                content = c->str;
+                msg.content = c->str;
             } else if (c->type == JsonValue::kArray) {
                 for (const auto& part : c->arr) {
                     if (part.type != JsonValue::kObject) continue;
                     if (const JsonValue* t = part.find("text")) {
-                        if (t->type == JsonValue::kString) content += t->str;
+                        if (t->type == JsonValue::kString) msg.content += t->str;
                     }
                 }
             }
         }
-        if (!content.empty()) msgs.push_back({role, content});
+
+        // Extract tool_call_id for tool-role messages (multi-turn tool use)
+        if (const JsonValue* tcid = el.find("tool_call_id")) {
+            if (tcid->type == JsonValue::kString) msg.tool_call_id = tcid->str;
+        }
+
+        // Extract tool_calls for assistant messages
+        if (const JsonValue* tc_arr = el.find("tool_calls")) {
+            if (tc_arr->type == JsonValue::kArray) {
+                for (const auto& tc : tc_arr->arr) {
+                    if (tc.type != JsonValue::kObject) continue;
+                    ChatMessage::ToolCall call;
+                    if (const JsonValue* tid = tc.find("id")) {
+                        if (tid->type == JsonValue::kString) call.id = tid->str;
+                    }
+                    // function: {"name": "...", "arguments": "..."}
+                    if (const JsonValue* fn = tc.find("function")) {
+                        if (fn->type == JsonValue::kObject) {
+                            if (const JsonValue* fn_name = fn->find("name")) {
+                                if (fn_name->type == JsonValue::kString) call.name = fn_name->str;
+                            }
+                            if (const JsonValue* fn_args = fn->find("arguments")) {
+                                if (fn_args->type == JsonValue::kString) call.arguments_json = fn_args->str;
+                            }
+                        }
+                    }
+                    // Fallback: top-level name/arguments
+                    if (call.name.empty()) {
+                        if (const JsonValue* n = tc.find("name")) {
+                            if (n->type == JsonValue::kString) call.name = n->str;
+                        }
+                    }
+                    if (call.arguments_json.empty()) {
+                        if (const JsonValue* a = tc.find("arguments")) {
+                            if (a->type == JsonValue::kString) call.arguments_json = a->str;
+                        }
+                    }
+                    msg.tool_calls.push_back(std::move(call));
+                }
+            }
+        }
+
+        msgs.push_back(std::move(msg));
     }
     return msgs;
 }

@@ -120,6 +120,16 @@ bool arch_is_known(const std::string& arch);
 struct ChatMessage {
     std::string role;
     std::string content;
+    // Tool-call data for multi-turn tool use: assistant messages with
+    // tool_calls get these populated; `tool` role messages get
+    // tool_call_id set.
+    struct ToolCall {
+        std::string id;
+        std::string name;
+        std::string arguments_json;
+    };
+    std::vector<ToolCall> tool_calls;
+    std::string tool_call_id;
 };
 
 // One OpenAI-style function tool definition, as passed to a chat template's
@@ -354,6 +364,12 @@ private:
 
     uint64_t dense_bytes_ = 0;
     uint64_t sparse_bytes_ = 0;
+
+    // Dequantized F32 copies of non-F32 norm/bias tensors. The original
+    // TensorDescriptor.mapped_ptr is updated to point into these so the
+    // forward pass (which only applies F32 norms/biases) picks them up.
+    // Kept alive for the engine's lifetime.
+    std::vector<std::vector<float>> converted_norms_;
 
     // Reused across forward_token calls so large models (36–80 layers) do not
     // heap-allocate Q/K/V/FFN scratch on every token. Guarded by engine_mtx_.

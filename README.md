@@ -553,29 +553,24 @@ The short list:
 
 1. **No batched prefill.** Requests serialize on a mutex; matmul
    dominates (96% of prefill, 82% of decode).
-2. **Tool calling is single-turn.** Multi-turn `tool` role / `tool_calls`
-   history messages are not parsed; empty-content assistant turns are
-   dropped before templating.
-3. **Non-F32 (F16/BF16) norms/biases are ignored.** All-half SafeTensors
-   models load with a warning and run with identity norms.
-4. **Qwen3 needs a large token budget** (`max_tokens` ≥ 128) to finish
+2. **Qwen3 needs a large token budget** (`max_tokens` ≥ 128) to finish
    thinking and answer.
-5. **SystemOne at baseline** on the built-in sentiment set (10/30).
-6. **IQ quantizers are simplified** (no importance matrix); IQ
+3. **SystemOne at baseline** on the built-in sentiment set (10/30).
+4. **IQ quantizers are simplified** (no importance matrix); IQ
    dequantizers drop remainders on direct calls.
-7. **Native Vulkan is detection-only**; GPU chat uses the hybrid
+5. **Native Vulkan is detection-only**; GPU chat uses the hybrid
    llama.cpp path (`--backend auto`), not in-process Vulkan kernels.
-8. **Hybrid llama.cpp** needs a separate `llama-server` binary; without
+6. **Hybrid llama.cpp** needs a separate `llama-server` binary; without
    it (or without a GPU), serve stays on native CPU. Large models on GPU
    depend on the llama.cpp build you install (CUDA vs Vulkan).
-9. **Windows packages** are built by CI (MSVC) and published as
+7. **Windows packages** are built by CI (MSVC) and published as
    `jxai-windows-x64.zip`; treat end-to-end Windows *runtime* as
    best-effort until someone validates a downloaded zip on a host.
    Desktop UI config still defaults to `models/test_qwen.gguf`
    (launchers refuse it).
-10. **True deepseek/deepseek2 arch unverified** (see §4).
-11. **No default model in a clean clone** — live API tests / launcher
-    need a downloaded GGUF or `MOE_MODEL`.
+8. **True deepseek/deepseek2 arch unverified** (see §4).
+9. **No default model in a clean clone** — live API tests / launcher
+   need a downloaded GGUF or `MOE_MODEL`.
 
 ---
 

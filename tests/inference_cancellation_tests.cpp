@@ -286,6 +286,39 @@ int run_cli(int, char**) {
         expect_cancel([&] { engine->reset_slot(0, token); });
         require_clean(*engine, false);
     });
+    test("queue policy updates preserve leased KV and fail transactionally", [&] {
+        auto engine = load_engine();
+        auto limits = engine->configured_runtime_limits();
+        {
+            auto lease = engine->reserve_cache(0, 16);
+            const auto before = engine->paged_block_stats();
+            size_t persisted = 0;
+            limits.inference_queue_capacity = 2;
+            engine->configure_runtime(limits, [&] { ++persisted; });
+            const auto after = engine->paged_block_stats();
+            require(after.global_memory_bytes == before.global_memory_bytes && after.global_used_blocks == before.global_used_blocks && after.active_leases == 1, "Queue-only update changed leased KV pages");
+            auto blocked = limits;
+            ++blocked.paged_attention_blocks;
+            blocked.inference_queue_capacity = 3;
+            bool busy = false;
+            try { engine->configure_runtime(blocked, [&] { ++persisted; }); }
+            catch (const InferenceLimitError& error) { busy = error.status == 409 && error.code == "runtime_busy"; }
+            require(busy && persisted == 1 && engine->scheduler_stats().queue_capacity == 2, "KV admission failure partially changed queue configuration");
+            auto failed = limits;
+            failed.inference_queue_capacity = 4;
+            bool persistence_failed = false;
+            try { engine->configure_runtime(failed, [] { throw std::runtime_error("injected configuration write failure"); }); }
+            catch (const std::runtime_error& error) { persistence_failed = std::string(error.what()) == "injected configuration write failure"; }
+            require(persistence_failed && engine->scheduler_stats().queue_capacity == 2 && engine->configured_runtime_limits().inference_queue_capacity == 2, "Failed persistence partially changed queue configuration");
+            blocked.inference_queue_capacity = 0;
+            bool invalid = false;
+            try { engine->configure_runtime(blocked, [&] { ++persisted; }); }
+            catch (const InferenceLimitError& error) { invalid = error.status == 400 && error.code == "invalid_parameter"; }
+            require(invalid && persisted == 1 && engine->paged_block_stats().global_memory_bytes == before.global_memory_bytes, "Invalid queue capacity changed runtime or persisted state");
+        }
+        engine->reset_slot(0);
+        require_clean(*engine, false);
+    });
     test("unavailable required expert weights fail closed", [&] {
         auto engine = load_engine();
         engine->configure_inference_io_for_tests(nullptr, true, true);
