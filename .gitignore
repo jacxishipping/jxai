@@ -1,0 +1,56 @@
+# Binaries and build artifacts
+build/
+build-sanitized/
+bin/
+out/
+*.exe
+*.obj
+*.o
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.ninja_deps
+*.ninja_log
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+
+# Node & Frontend
+node_modules/
+web/node_modules/
+.npm
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Desktop / .NET
+**/bin/
+**/obj/
+dist/
+*.user
+*.suo
+**/target/
+
+# IDE & OS
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Model weights & temporary files
+models/
+*.gguf
+*.safetensors
+*.tmp
+
+# Optional llama.cpp hybrid binary (scripts/fetch_llama_server.*)
+tools/llama/
+
+# Python
+__pycache__/
+*.py[cod]
+

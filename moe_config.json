@@ -1,0 +1,15 @@
+{
+  "active_slots": 4,
+  "api_host": "127.0.0.1",
+  "api_port": 8001,
+  "bypass_io": true,
+  "direct_dma": true,
+  "engine": "MoE-Stream-Engine-v2",
+  "first_run_completed": true,
+  "max_context": 32768,
+  "model_path": "models/real/qwen2.5-0.5b-instruct-q4_0.gguf",
+  "paged_attention_blocks": 2048,
+  "speculative_draft_tokens": 4,
+  "temperature": 0.75,
+  "top_p": 0.95
+}
