@@ -9,7 +9,7 @@ on:
 jobs:
   engine:
     name: moe_engine test
-    runs-on: ubuntu-latest
+    runs-on: runcloud-standard-4
     steps:
       - uses: actions/checkout@v4
 
@@ -54,7 +54,7 @@ jobs:
 
   engine-sanitizers:
     name: engine ASan and UBSan
-    runs-on: ubuntu-latest
+    runs-on: runcloud-standard-4
     steps:
       - uses: actions/checkout@v4
       - name: Install build dependencies
@@ -81,7 +81,7 @@ jobs:
 
   web:
     name: web npm test
-    runs-on: ubuntu-latest
+    runs-on: runcloud-standard-4
     defaults:
       run:
         working-directory: web
